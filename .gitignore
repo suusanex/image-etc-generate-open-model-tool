@@ -424,3 +424,18 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# ローカル専用
+.review/
+.openclaw/
+.venv/
+__pycache__/
+.env*
+.modal.toml
+generation.json
+settings.json
+*.png
+logs/
+*.jsonl
+artifacts/
+*.safetensors

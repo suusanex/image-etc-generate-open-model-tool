@@ -1,0 +1,9 @@
+{
+  "prompt": "",
+  "negative": "",
+  "width": 1024,
+  "height": 1024,
+  "seed": -1,
+  "steps": 30,
+  "cfg": 4
+}

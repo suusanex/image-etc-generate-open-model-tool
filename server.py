@@ -1,0 +1,136 @@
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import modal
+
+app = modal.App("anima-studio")
+volume = modal.Volume.from_name("anima-weights", create_if_missing=True)
+mount = {"/weights": volume}
+commit = "63e5bf594339f676b4b15e072529873e3448409e"
+revision = "f973fc41ec7545364ac9776c2440285f43ff2a30"
+unet = "anima-aesthetic-v1.1.safetensors"
+clip = "qwen_3_06b_base.safetensors"
+vae = "qwen_image_vae.safetensors"
+base = modal.Image.debian_slim(python_version="3.12")
+
+
+@app.function(image=base.pip_install("huggingface_hub"), volumes=mount, timeout=1800)
+def prepare():
+    from huggingface_hub import hf_hub_download
+
+    for folder, name in [("diffusion_models", unet), ("text_encoders", clip), ("vae", vae)]:
+        hf_hub_download("circlestone-labs/Anima", f"split_files/{folder}/{name}",
+                        revision=revision, local_dir="/weights")
+    volume.commit()
+
+
+image = (base.apt_install("git", "libgl1", "libglib2.0-0")
+         .run_commands("git init /comfy && cd /comfy && "
+                       f"git fetch --depth=1 https://github.com/Comfy-Org/ComfyUI.git {commit} && "
+                       "git checkout FETCH_HEAD",
+                       "pip install -r /comfy/requirements.txt"))
+
+
+def workflow(p):
+    def node(kind, **inputs):
+        return {"class_type": kind, "inputs": inputs}
+
+    return {
+        "1": node("UNETLoader", unet_name=unet, weight_dtype="default"),
+        "2": node("CLIPLoader", clip_name=clip, type="stable_diffusion"),
+        "3": node("VAELoader", vae_name=vae),
+        "4": node("CLIPTextEncode", clip=["2", 0], text=p["prompt"]),
+        "5": node("CLIPTextEncode", clip=["2", 0], text=p["negative"]),
+        "6": node("EmptyLatentImage", width=p["width"], height=p["height"], batch_size=1),
+        "7": node("KSampler", model=["1", 0], positive=["4", 0], negative=["5", 0],
+                  latent_image=["6", 0], seed=p["seed"], steps=p["steps"], cfg=p["cfg"],
+                  sampler_name="er_sde", scheduler="simple", denoise=1.0),
+        "8": node("VAEDecode", samples=["7", 0], vae=["3", 0]),
+        "9": node("SaveImage", images=["8", 0], filename_prefix="result"),
+    }
+
+
+def api(path, body=None):
+    request = Request("http://127.0.0.1:8188/" + path,
+                      None if body is None else json.dumps(body).encode(),
+                      {"Content-Type": "application/json"})
+    with urlopen(request, timeout=15) as response:
+        return json.load(response)
+
+
+def failure(error):
+    if isinstance(error, HTTPError):
+        return f"HTTP{error.code}"
+    if isinstance(error, URLError):
+        return type(error.reason).__name__
+    return type(error).__name__
+
+
+def execution_error(status):
+    for kind, data in status.get("messages", []):
+        if kind == "execution_error":
+            node = str(data.get("node_id"))
+            name = str(data.get("exception_type"))
+            if node in "123456789" and re.fullmatch(r"[\w.]{1,96}", name, re.ASCII):
+                return f"node{node}.{name}"
+    return "ExecutionFailed"
+
+
+@app.cls(image=image, volumes=mount, gpu="L4", max_containers=1,
+         scaledown_window=15, timeout=600)
+class Studio:
+    @modal.enter()
+    def start(self):
+        if modal.is_local():
+            raise RuntimeError("ComfyUI requires the deployed Modal container")
+        Path("/data").mkdir(exist_ok=True)
+        Path("/data/models").symlink_to("/weights/split_files")
+        self.process = subprocess.Popen(
+            ["python", "main.py", "--base-directory", "/data", "--disable-metadata",
+             "--listen", "127.0.0.1"], cwd="/comfy",
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @modal.method()
+    def generate(self, request_id, params):
+        start = time.monotonic()
+        stage = "startup"
+        problem = None
+        try:
+            while True:
+                if self.process.poll() is not None:
+                    problem = f"Exit{self.process.returncode}"
+                    return None, stage, problem
+                try:
+                    api("system_stats")
+                    break
+                except URLError:
+                    if time.monotonic() - start > 120:
+                        raise
+                    time.sleep(1)
+            stage = "submit"
+            graph = workflow(params)
+            graph["9"]["inputs"]["filename_prefix"] = "result_" + request_id
+            job = api("prompt", {"prompt": graph})["prompt_id"]
+            stage = "history"
+            while not (record := api("history/" + job).get(job)):
+                time.sleep(1)
+            if record["status"]["status_str"] != "success":
+                problem = execution_error(record["status"])
+                stage = "execute"
+                return None, stage, problem
+            stage = "read"
+            path = Path("/data/output") / record["outputs"]["9"]["images"][0]["filename"]
+            png = path.read_bytes()
+            path.unlink()
+            return png, stage, None
+        except Exception as error:
+            problem = failure(error)
+            return None, stage, problem
+        finally:
+            print(json.dumps(dict(id=request_id, stage=stage, error=problem,
+                                  seconds=round(time.monotonic() - start, 2))))
