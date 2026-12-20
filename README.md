@@ -1,0 +1,2 @@
+# image-etc-generate-open-model-tool
+オープン系モデルを使って画像などを生成するための便利ツール。まずはModalやRunPodのようなGPU能力を貸し出すサービスを想定して作る。
