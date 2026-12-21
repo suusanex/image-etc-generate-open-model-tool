@@ -24,7 +24,8 @@ try
     try { await run.Generate(p with { Seed = 42 }, "fixture.py"); throw new Exception("Expected failure"); }
     catch (IOException) { }
     var log = File.ReadAllText(run.LogPath);
-    if (log.Contains("synthetic") || log.Contains("exclude-test") || !log.Contains("execute:node7.OutOfMemoryError"))
+    if (log.Contains("synthetic") || log.Contains("exclude-test") ||
+        !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123"))
         throw new Exception("Diagnostics");
     foreach (string line in File.ReadLines(run.LogPath)) using (JsonDocument.Parse(line)) { }
     Console.WriteLine("Client checks passed");

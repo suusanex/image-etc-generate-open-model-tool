@@ -1,3 +1,4 @@
+from io import BytesIO
 import json
 from pathlib import Path
 import unittest
@@ -25,32 +26,51 @@ class Checks(unittest.TestCase):
 
     @patch("bridge.modal.Cls.from_name")
     def test_bridge(self, lookup):
-        remote = lookup.return_value.return_value.generate.remote
-        remote.return_value = (b"png", "read", None)
+        spawn = lookup.return_value.return_value.generate.spawn
+        pending = spawn.return_value
+        pending.object_id = "fc-test"
+        pending.get.return_value = (b"png", "read", None)
         self.assertEqual(bridge.call("id", self.p)[0], b"png")
-        remote.assert_called_once_with("id", self.p)
-        remote.side_effect = TimeoutError("private-test")
-        self.assertEqual(bridge.call("id", self.p), (None, "remote", "TimeoutError"))
+        spawn.assert_called_once_with("id", self.p)
+        pending.get.side_effect = TimeoutError("private-test")
+        self.assertEqual(bridge.call("id", self.p, wait=1),
+                         (None, "remote", "WaitTimeoutCancelRequested"))
+        pending.cancel.assert_called_once_with()
+
+    def test_startup_trace(self):
+        trace = server.StartupTrace(BytesIO(
+            b'  File "/comfy/main.py", line 37, in <module>\n'
+            b'    private-test\n'
+            b"ModuleNotFoundError: No module named 'comfy_extra'\n"))
+        trace.thread.join(timeout=1)
+        self.assertEqual(trace.details(), {"site": "main.py:37", "exception": "ModuleNotFoundError",
+                                          "hint": "MissingModule.comfy_extra"})
 
     @patch("builtins.print")
     @patch("server.api")
     @patch("server.subprocess.Popen")
+    @patch("server.StartupTrace")
     @patch.object(Path, "mkdir")
+    @patch.object(Path, "is_symlink", return_value=False)
     @patch.object(Path, "symlink_to")
     @patch("server.modal.is_local", return_value=False)
-    def test_local_method(self, local, link, mkdir, popen, api, log):
+    def test_local_method(self, local, link, is_link, mkdir, trace, popen, api, log):
         studio = server.Studio()
+        rid = "a" * 32
         popen.return_value.poll.return_value = None
         result = {"status": {"status_str": "success"},
                   "outputs": {"9": {"images": [{"filename": "a.png"}]}}}
         api.side_effect = [{}, {"prompt_id": "job"}, {"job": result}]
         with patch.object(Path, "read_bytes", return_value=b"png"), patch.object(Path, "unlink"):
-            self.assertEqual(studio.generate.local("id", self.p)[0], b"png")
+            self.assertEqual(studio.generate.local(rid, self.p)[0], b"png")
         result["status"] = {"status_str": "error", "messages": [
             ["execution_error", {"exception_type": "OutOfMemoryError", "node_id": "7",
                                  "exception_message": "private-test"}]]}
         api.side_effect = [{}, {"prompt_id": "job"}, {"job": result}]
-        self.assertEqual(studio.generate.local("id", self.p)[1:], ("execute", "node7.OutOfMemoryError"))
+        self.assertEqual(studio.generate.local(rid, self.p)[1:], ("execute", "node7.OutOfMemoryError"))
         api.side_effect = [{}, HTTPError("", 400, "private-test", {}, None)]
-        self.assertEqual(studio.generate.local("id", self.p)[1:], ("submit", "HTTP400"))
+        self.assertEqual(studio.generate.local(rid, self.p)[1:], ("submit", "HTTP400"))
         self.assertNotIn("private-test", str(log.call_args_list))
+        events = [json.loads(x.args[0]) for x in log.call_args_list]
+        self.assertIn(("history", "start"), [(x["stage"], x["event"]) for x in events])
+        self.assertTrue(all(x["id"] == rid for x in events))

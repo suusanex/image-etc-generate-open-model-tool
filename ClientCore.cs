@@ -64,23 +64,44 @@ class Session(string root)
         });
         using var buffer = new MemoryStream();
         var output = child.StandardOutput.BaseStream.CopyToAsync(buffer);
-        var errors = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        var errors = ReadBridgeDiagnostics(child.StandardError);
         await using (var stream = child.StandardInput.BaseStream)
             await stream.WriteAsync(payload);
         await Task.WhenAll(child.WaitForExitAsync(), output, errors);
-        timeout.Token.ThrowIfCancellationRequested();
+        if (timeout.IsCancellationRequested)
+        {
+            Log("bridge", "LocalWaitTimeout");
+            timeout.Token.ThrowIfCancellationRequested();
+        }
         var bytes = buffer.ToArray();
         if (child.ExitCode != 0)
         {
             string code = System.Text.Encoding.ASCII.GetString(bytes);
             Log("bridge", $"Exit{child.ExitCode}:" +
-                (Regex.IsMatch(code, @"\A(lookup|remote|startup|submit|history|execute|read):[A-Za-z0-9_.-]{1,120}\z") ? code : "Unknown"));
+                (Regex.IsMatch(code, @"\A(input|lookup|enqueue|remote|cancel|setup|startup|submit|history|execute|read):[A-Za-z0-9_.-]{1,120}\z") ? code : "Unknown"));
             throw new IOException();
         }
         if (!bytes.AsSpan().StartsWith(new byte[] {137, 80, 78, 71, 13, 10, 26, 10}))
+        {
+            Log("bridge", "InvalidPngSignature");
             throw new InvalidDataException();
+        }
         Log("bridge", "Received");
         return bytes;
+    }
+
+    async Task ReadBridgeDiagnostics(StreamReader reader)
+    {
+        // 子プロセスの生ログを捨て、照合用に定義した1行だけ取り込む。
+        bool recorded = false;
+        while (await reader.ReadLineAsync() is { } line)
+        {
+            if (!recorded && Regex.IsMatch(line, @"\AANIMA_CALL fc-[A-Za-z0-9]{1,64}\z"))
+            {
+                Log("enqueue", line["ANIMA_CALL ".Length..]);
+                recorded = true;
+            }
+        }
     }
 
     public string Save(byte[] png, string folder)

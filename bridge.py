@@ -4,19 +4,34 @@ import sys
 import modal
 
 
-def call(request_id, params):
+def call(request_id, params, *, studio=None, wait=14 * 60):
     stage = "lookup"
     try:
-        studio = modal.Cls.from_name("anima-studio", "Studio")
+        if studio is None:
+            studio = modal.Cls.from_name("anima-studio", "Studio")
         studio.hydrate()
+        stage = "enqueue"
+        pending = studio().generate.spawn(request_id, params)
+        print(f"ANIMA_CALL {pending.object_id}", file=sys.stderr, flush=True)
         stage = "remote"
-        return studio().generate.remote(request_id, params)
+        try:
+            return pending.get(timeout=wait)
+        except TimeoutError:
+            stage = "cancel"
+            pending.cancel()
+            return None, "remote", "WaitTimeoutCancelRequested"
     except Exception as error:
         return None, stage, type(error).__name__
 
 
 if __name__ == "__main__":
-    png, step, reason = call(sys.argv[1], json.load(sys.stdin.buffer))
+    try:
+        request_id = sys.argv[1]
+        params = json.load(sys.stdin.buffer)
+    except (IndexError, ValueError) as error:
+        png, step, reason = None, "input", type(error).__name__
+    else:
+        png, step, reason = call(request_id, params)
     if reason:
         sys.stdout.buffer.write(f"{step}:{reason}".encode("ascii"))
         sys.exit(1)
