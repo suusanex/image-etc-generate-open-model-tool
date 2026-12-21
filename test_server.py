@@ -63,6 +63,7 @@ class Checks(unittest.TestCase):
         api.side_effect = [{}, {"prompt_id": "job"}, {"job": result}]
         with patch.object(Path, "read_bytes", return_value=b"png"), patch.object(Path, "unlink"):
             self.assertEqual(studio.generate.local(rid, self.p)[0], b"png")
+        self.assertIn("--disable-all-custom-nodes", popen.call_args.args[0])
         result["status"] = {"status_str": "error", "messages": [
             ["execution_error", {"exception_type": "OutOfMemoryError", "node_id": "7",
                                  "exception_message": "private-test"}]]}

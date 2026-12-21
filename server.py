@@ -148,9 +148,10 @@ class Studio:
                 if not models.is_symlink():
                     models.symlink_to("/weights/split_files")
                 enter("startup")
+                # 標準ノードだけを使い、作業ディレクトリ側のカスタムノードは読み込まない。
                 self.process = subprocess.Popen(
                     ["python", "main.py", "--base-directory", "/data", "--disable-metadata",
-                     "--listen", "127.0.0.1"], cwd="/comfy",
+                     "--disable-all-custom-nodes", "--listen", "127.0.0.1"], cwd="/comfy",
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 self.trace = StartupTrace(self.process.stderr)
             else:
