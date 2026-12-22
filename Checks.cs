@@ -17,12 +17,20 @@ try
         catch (ArgumentException) { }
     }
     p = p with { Prompt = "synthetic-検査", Negative = "exclude-test" };
-    var bytes = await run.Generate(p, "fixture.py");
+    string? call = null;
+    var bytes = await run.Generate(p, "fixture.py", id => call = id);
+    if (call != "fc-fixture0123") throw new Exception("Live call ID");
+    if (ModalDashboard.Address("sample", "main", "test-app").AbsoluteUri !=
+        "https://modal.com/apps/sample/main/deployed/test-app" ||
+        ModalDashboard.Address("sample", "main", "../test-app").AbsoluteUri != "https://modal.com/apps")
+        throw new Exception("Dashboard target");
     var path = run.Save(bytes, root);
     if (!File.ReadAllBytes(path).SequenceEqual(bytes) || path == run.Save(bytes, root))
         throw new Exception("Save");
     try { await run.Generate(p with { Seed = 42 }, "fixture.py"); throw new Exception("Expected failure"); }
-    catch (IOException) { }
+    catch (BridgeFailure e) when (e.Code == "execute:node7.OutOfMemoryError") { }
+    try { await run.Generate(p with { Seed = 43 }, "fixture.py"); throw new Exception("Expected timeout"); }
+    catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested") { }
     var log = File.ReadAllText(run.LogPath);
     if (log.Contains("synthetic") || log.Contains("exclude-test") ||
         !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123"))

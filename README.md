@@ -48,6 +48,27 @@ Seed は -1 で毎回ランダム、固定するなら表示された非負整�
 Generate でプレビューし、次の生成前に Save PNG で「ピクチャ」内の AnimaStudio へ保存する。
 同期フォルダーになっていないか確認すること。
 
+**Open Modal Dashboard** は生成中も利用できる。Modal が受理すると画面に Call ID が表示される。
+受理は GPU の割り当てや実行開始を意味しないので、割り当てやキャンセルの結果は Dashboard で確認する。
+`ANIMA_MODAL_WORKSPACE` にワークスペースの URL 上の名前を設定すると対象 App を直接開く。
+未設定なら Modal のアプリ一覧を開く。環境は `ANIMA_MODAL_ENVIRONMENT`（既定 `main`）、
+App 名は `ANIMA_MODAL_APP`（既定 `anima-studio`）で、呼び出し先と管理画面の両方に使われる。
+
+既存のキューに影響させず GUI を検証する場合は、既存 Volume を使う別名 App をデプロイし、
+GUI の接続先をその名前にする。L40S で試す例（ワークスペース名は自分のものに置換）：
+
+```powershell
+$env:ANIMA_DEPLOY_GPU = 'L40S'
+.venv\Scripts\modal deploy --env main --name anima-studio-gui-check server.py
+Remove-Item Env:ANIMA_DEPLOY_GPU
+$env:ANIMA_MODAL_APP = 'anima-studio-gui-check'
+$env:ANIMA_MODAL_ENVIRONMENT = 'main'
+$env:ANIMA_MODAL_WORKSPACE = 'your-workspace'
+dotnet run --file Studio.cs
+```
+
+検証後、不要になった別名 App は停止する。元 App の待機要求は別 App のデプロイでは取り消されない。
+
 入力は標準入力経由で渡し、画像と入力は Modal 側でも処理される。クラウドへ送れない情報は入力しない。
 PNG へのワークフロー埋め込みは無効。アプリのログは
 `%LOCALAPPDATA%\AnimaStudio\events.jsonl`。発生時刻・要求 ID・工程・経過ミリ秒・結果を記録し、

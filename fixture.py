@@ -10,5 +10,8 @@ print("ANIMA_CALL fc-fixture0123", file=sys.stderr)
 if p["seed"] == 42:
     sys.stdout.write("execute:node7.OutOfMemoryError")
     sys.exit(1)
+if p["seed"] == 43:
+    sys.stdout.write("remote:WaitTimeoutCancelRequested")
+    sys.exit(1)
 sys.stdout.buffer.write(base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))

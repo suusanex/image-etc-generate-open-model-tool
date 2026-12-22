@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 
 import modal
@@ -8,7 +9,10 @@ def call(request_id, params, *, studio=None, wait=14 * 60):
     stage = "lookup"
     try:
         if studio is None:
-            studio = modal.Cls.from_name("anima-studio", "Studio")
+            studio = modal.Cls.from_name(
+                os.getenv("ANIMA_MODAL_APP") or "anima-studio", "Studio",
+                environment_name=os.getenv("ANIMA_MODAL_ENVIRONMENT") or "main",
+            )
         studio.hydrate()
         stage = "enqueue"
         pending = studio().generate.spawn(request_id, params)

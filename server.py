@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -114,7 +115,7 @@ class StartupTrace:
                                  ("hint", self.hint)) if v is not None}
 
 
-@app.cls(image=image, volumes=mount, gpu="L4", max_containers=1,
+@app.cls(image=image, volumes=mount, gpu=os.getenv("ANIMA_DEPLOY_GPU") or "L4", max_containers=1,
          scaledown_window=15, timeout=600)
 class Studio:
     process = None
