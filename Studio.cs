@@ -12,7 +12,10 @@ using Microsoft.UI.Reactor;
 using Microsoft.UI.Reactor.Core;
 using static Microsoft.UI.Reactor.Factories;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.Windows.Storage.Pickers;
 using System.Globalization;
+using System.Diagnostics;
+using Windows.ApplicationModel.DataTransfer;
 
 ReactorApp.Run<Studio>("Anima Studio", width: 880, height: 870);
 
@@ -21,10 +24,25 @@ sealed class Studio : Component
     static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnimaStudio");
     Session run = new(Root);
     string prompt, negative, width, height, seed, steps, cfg;
+    int samplerIndex;
+    int gpuIndex;
+    string requestedGpu = "Default";
+    CancellationTokenSource? cancellation;
     string status = "Ready";
+    string? callId;
+    string? diagnostics;
+    string copyStatus = "";
+    string saveStatus = "";
+    static readonly string ModalApp = Environment.GetEnvironmentVariable("ANIMA_MODAL_APP") is { Length: > 0 } app
+        ? app : "anima-studio";
+    static readonly string ModalEnvironment = Environment.GetEnvironmentVariable("ANIMA_MODAL_ENVIRONMENT") is { Length: > 0 } env
+        ? env : "main";
+    static readonly string? DashboardWorkspace = Environment.GetEnvironmentVariable("ANIMA_MODAL_WORKSPACE");
+    static readonly Uri Dashboard = ModalDashboard.Address(DashboardWorkspace, ModalEnvironment, ModalApp);
     byte[]? png;
     BitmapImage? preview;
     bool busy;
+    bool saving;
 
     public Studio()
     {
@@ -38,19 +56,43 @@ sealed class Studio : Component
         seed = p.Seed.ToString();
         steps = p.Steps.ToString();
         cfg = p.Cfg.ToString(CultureInfo.InvariantCulture);
+        samplerIndex = Array.IndexOf(Samplers.Names, p.Sampler);
+        if (samplerIndex < 0) status = "Unsupported sampler in generation.json. Select a sampler.";
+        try
+        {
+            gpuIndex = run.LoadGpu();
+            if (gpuIndex < 0) status = "Unknown saved GPU. Select a GPU.";
+        }
+        catch (Exception e) { gpuIndex = -1; Fail("gpu", e); }
+    }
+
+    void ReportFailure(string summary, string code)
+    {
+        status = summary;
+        diagnostics = GenerationDiagnostics.Format(summary, code, run.Id, DateTimeOffset.UtcNow,
+            ModalApp, ModalEnvironment, DashboardWorkspace, callId, requestedGpu);
+        copyStatus = "";
     }
 
     void Fail(string stage, Exception error)
     {
-        status = $"{stage}: {error.GetType().Name} — {run.LogPath}";
-        try { run.Log(stage, $"{error.GetType().Name}:{error.HResult}"); }
-        catch (Exception) { status += " (log unavailable)"; }
+        string code = $"{stage}:{error.GetType().Name}:0x{error.HResult:X8}";
+        string summary = $"Operation failed: {stage}.";
+        try { run.Log(stage, code); }
+        catch (Exception) { summary += " (log unavailable)"; }
+        ReportFailure(summary, code);
     }
 
     async Task Generate(Action refresh)
     {
-        if (busy) return;
+        if (busy || saving || samplerIndex < 0 || gpuIndex < 0) return;
+        requestedGpu = Gpu.Options[gpuIndex].Id;
+        using var cancel = new CancellationTokenSource();
         busy = true;
+        callId = null;
+        diagnostics = null;
+        copyStatus = "";
+        saveStatus = "";
         png = null;
         preview = null;
         run = new(Root);
@@ -58,37 +100,122 @@ sealed class Studio : Component
         try
         {
             var p = new Parameters(prompt, negative, int.Parse(width), int.Parse(height),
-                long.Parse(seed), int.Parse(steps), double.Parse(cfg, NumberStyles.Float, CultureInfo.InvariantCulture)).Resolve();
-            status = $"Generating… Seed: {p.Seed}";
+                long.Parse(seed), int.Parse(steps), double.Parse(cfg, NumberStyles.Float, CultureInfo.InvariantCulture),
+                Samplers.Names[samplerIndex]).Resolve();
+            status = $"Submitting to Modal… Seed: {p.Seed}";
             refresh();
             stage = "generate";
-            var bytes = await run.Generate(p);
+            var bytes = await run.Generate(p, onCall: id =>
+            {
+                callId = id;
+                cancellation = cancel;
+                status = $"Accepted by Modal; waiting for result. GPU request: {requestedGpu} | Seed: {p.Seed}";
+                refresh();
+            }, gpu: requestedGpu, cancel: cancel.Token);
+            cancellation = null;
             stage = "preview";
             using var stream = new MemoryStream(bytes).AsRandomAccessStream();
             var bitmap = new BitmapImage();
             await bitmap.SetSourceAsync(stream);
+            if (bitmap.PixelWidth == 0 || bitmap.PixelHeight == 0)
+                throw new InvalidDataException("The PNG could not be decoded.");
             preview = bitmap;
             png = bytes;
-            status = $"Seed: {p.Seed}";
+            status = $"Seed: {p.Seed} | Sampler: {p.Sampler} | GPU request: {requestedGpu}";
             run.Log(stage, "Ready");
         }
+        catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested")
+        {
+            ReportFailure("Wait timed out. Cancellation requested, not confirmed. Check Modal before retrying.", e.Code);
+        }
+        catch (OperationCanceledException)
+        {
+            ReportFailure("Local wait timed out. Remote state unknown. Check Modal before retrying.", "bridge:LocalWaitTimeout");
+        }
+        catch (BridgeFailure e)
+        {
+            ReportFailure(GenerationDiagnostics.Guidance(e.Code), e.Code);
+        }
         catch (Exception e) { Fail(stage, e); }
-        finally { busy = false; refresh(); }
+        finally { cancellation = null; busy = false; refresh(); }
     }
 
     public override Element Render()
     {
         var (_, update) = UseReducer(0, threadSafe: true);
         void Refresh() => update(n => n + 1);
-        void Save()
+        void SelectGpu(int index)
         {
-            if (png is null) return;
+            if (busy || index < 0 || index >= Gpu.Options.Length || index == gpuIndex) return;
             try
             {
-                status = run.Save(png, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "AnimaStudio"));
+                run.SaveGpu(index);
+                if (gpuIndex < 0) status = "Ready";
+                gpuIndex = index;
+            }
+            catch (Exception e) { Fail("gpu", e); }
+            Refresh();
+        }
+        void Cancel()
+        {
+            if (cancellation is not { IsCancellationRequested: false } source) return;
+            status = "Requesting cancellation…";
+            source.Cancel();
+            Refresh();
+        }
+        void SelectSampler(int index)
+        {
+            if (index < 0 || index >= Samplers.Names.Length || index == samplerIndex) return;
+            if (samplerIndex < 0) status = "Ready";
+            samplerIndex = index;
+            Refresh();
+        }
+        void OpenDashboard()
+        {
+            try { Process.Start(new ProcessStartInfo(Dashboard.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
+            catch (Exception e) { Fail("dashboard", e); Refresh(); }
+        }
+        void CopyDiagnostics()
+        {
+            if (diagnostics is not { } text) return;
+            try
+            {
+                var data = new DataPackage();
+                data.SetText(text);
+                Clipboard.SetContent(data);
+                Clipboard.Flush();
+                copyStatus = "Diagnostics copied.";
+            }
+            catch (Exception)
+            {
+                copyStatus = "Clipboard unavailable. Select and copy the diagnostics text.";
+            }
+            Refresh();
+        }
+        async Task Save()
+        {
+            if (png is not { } bytes || busy || saving) return;
+            saving = true;
+            saveStatus = "";
+            Refresh();
+            try
+            {
+                var window = ReactorApp.PrimaryWindow ?? throw new InvalidOperationException("The main window is unavailable.");
+                var picker = new FileSavePicker(window.AppWindow.Id)
+                {
+                    SuggestedStartLocation = PickerLocationId.PicturesLibrary,
+                    SuggestedFileName = $"Anima-{DateTime.Now:yyyyMMdd-HHmmss}",
+                    DefaultFileExtension = ".png",
+                    ShowOverwritePrompt = true
+                };
+                picker.FileTypeChoices.Add("PNG", new List<string> { ".png" });
+                var result = await picker.PickSaveFileAsync();
+                if (result is null) return;
+                await run.SaveAsync(bytes, result.Path);
+                saveStatus = $"Saved: {result.Path}";
             }
             catch (Exception e) { Fail("save", e); }
-            Refresh();
+            finally { saving = false; Refresh(); }
         }
         return ScrollViewer(VStack(10,
             TextBlock("Anima Aesthetic 1.1"),
@@ -100,10 +227,22 @@ sealed class Studio : Component
                 TextBox(steps, v => steps = v).Header("Steps").Width(95),
                 TextBox(cfg, v => cfg = v).Header("CFG").Width(95),
                 TextBox(seed, v => seed = v).Header("Seed (-1: random)").Width(220)),
-            HStack(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy),
-                Button("Save PNG", Save).IsEnabled(png != null)),
-            TextBlock(status),
-            preview is null ? TextBlock("") : Border(TextBlock("")).Background(new Microsoft.UI.Xaml.Media.ImageBrush { ImageSource = preview, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }).AutomationName("Preview").Height(420)
+            HStack(10,
+                ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").IsEnabled(!busy),
+                ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(320).IsEnabled(!busy)),
+            HStack(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy && !saving && samplerIndex >= 0 && gpuIndex >= 0),
+                Button("Cancel", Cancel).IsEnabled(cancellation is { IsCancellationRequested: false }),
+                Button("Open Modal Dashboard", OpenDashboard),
+                Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
+            TextBlock(copyStatus),
+            TextBlock(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
+            TextBlock(callId is null ? $"Modal app: {ModalApp}" : $"Modal app: {ModalApp} | Call ID: {callId}"),
+            diagnostics is null ? TextBlock("") : TextBox(diagnostics).Header("Diagnostics")
+                .IsReadOnly(true).AcceptsReturn(true).Height(185),
+            preview is null ? TextBlock("") : VStack(8,
+                Button("Save PNG As…", () => { _ = Save(); }).IsEnabled(!busy && !saving),
+                TextBlock(saveStatus).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
+                Border(TextBlock("")).Background(new Microsoft.UI.Xaml.Media.ImageBrush { ImageSource = preview, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }).AutomationName("Preview").Height(420))
         ).Padding(20));
     }
 }

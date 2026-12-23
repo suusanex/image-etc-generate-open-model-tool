@@ -7,24 +7,71 @@ string root = Directory.CreateTempSubdirectory().FullName;
 try
 {
     var run = new Session(root);
+    if (run.LoadGpu() != 0) throw new Exception("Deployment default");
+    int a10 = Array.FindIndex(Gpu.Options, g => g.Id == "A10");
+    run.SaveGpu(a10);
+    if (new Session(root).LoadGpu() != a10) throw new Exception("GPU persistence");
     var p = run.Load();
-    if (p.Width != 1024 || p.Seed != -1) throw new Exception("Defaults");
+    if (p.Width != 1024 || p.Seed != -1 || p.Sampler != "euler_ancestral") throw new Exception("Defaults");
     File.Copy("generation.example.json", Path.Combine(root, "generation.json"));
     if (run.Load() != p) throw new Exception("Template");
-    foreach (var bad in new[] { p, p with { Prompt = "x", Width = 65 }, p with { Prompt = "x", Cfg = double.NaN } })
+    foreach (var bad in new[] { p, p with { Prompt = "x", Width = 65 }, p with { Prompt = "x", Cfg = double.NaN },
+        p with { Prompt = "x", Sampler = "unsupported" } })
     {
         try { bad.Resolve(); throw new Exception("Accepted invalid input"); }
         catch (ArgumentException) { }
     }
-    p = p with { Prompt = "synthetic-検査", Negative = "exclude-test" };
-    var bytes = await run.Generate(p, "fixture.py");
-    var path = run.Save(bytes, root);
-    if (!File.ReadAllBytes(path).SequenceEqual(bytes) || path == run.Save(bytes, root))
-        throw new Exception("Save");
+    string config = Path.Combine(root, "generation.json");
+    File.WriteAllText(config, """{"prompt":"synthetic-検査","negative":"exclude-test"}""");
+    if (run.Load().Sampler != "euler_ancestral") throw new Exception("Default for existing settings");
+    File.WriteAllText(config, """{"prompt":"synthetic-検査","negative":"exclude-test","sampler":"er_sde"}""");
+    p = run.Load();
+    if (p.Sampler != "er_sde") throw new Exception("Sampler from settings");
+    string? call = null;
+    var bytes = await run.Generate(p, "fixture.py", id => call = id);
+    if (call != "fc-fixture0123") throw new Exception("Live call ID");
+    if (ModalDashboard.Address("sample", "main", "test-app").AbsoluteUri !=
+        "https://modal.com/apps/sample/main/deployed/test-app" ||
+        ModalDashboard.Address("sample", "main", "../test-app").AbsoluteUri != "https://modal.com/apps")
+        throw new Exception("Dashboard target");
+    var path = Path.Combine(root, "選んだ名前.PNG");
+    await run.SaveAsync(bytes, path);
+    if (!File.ReadAllBytes(path).SequenceEqual(bytes)) throw new Exception("Save to chosen path");
+    File.WriteAllBytes(path, new byte[bytes.Length + 1]);
+    await run.SaveAsync(bytes, path);
+    if (!File.ReadAllBytes(path).SequenceEqual(bytes)) throw new Exception("Overwrite PNG");
+    var wrongExtension = Path.Combine(root, "image.jpg");
+    try { await run.SaveAsync(bytes, wrongExtension); throw new Exception("Accepted a non-PNG path"); }
+    catch (ArgumentException) { }
+    if (File.Exists(wrongExtension)) throw new Exception("Wrote to a non-PNG path");
     try { await run.Generate(p with { Seed = 42 }, "fixture.py"); throw new Exception("Expected failure"); }
-    catch (IOException) { }
+    catch (BridgeFailure e) when (e.Code == "execute:node7.OutOfMemoryError") { }
+    try { await run.Generate(p with { Seed = 43 }, "fixture.py"); throw new Exception("Expected timeout"); }
+    catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested") { }
+    call = null;
+    try { await run.Generate(p with { Seed = 44 }, "fixture.py", id => call = id); throw new Exception("Expected lookup failure"); }
+    catch (BridgeFailure e) when (e.Code == "lookup:AppNotFound")
+    {
+        string summary = GenerationDiagnostics.Guidance(e.Code);
+        string report = GenerationDiagnostics.Format(summary, e.Code, run.Id, DateTimeOffset.UnixEpoch,
+            "test-app", "main", "sample", call, "A10");
+        if (call is not null || !summary.Contains("No generation was submitted.") ||
+            !report.Contains("lookup:AppNotFound") || !report.Contains("Modal app: test-app") ||
+            !report.Contains("Modal environment: main") || !report.Contains(run.Id.ToString("N")) ||
+            !report.Contains("Requested GPU: A10") || !report.Contains("Modal Call ID: (not recorded)") || report.Contains(p.Prompt))
+            throw new Exception("Copyable lookup diagnostics");
+    }
+    using var cancel = new CancellationTokenSource();
+    try
+    {
+        await run.Generate(p with { Seed = 45 }, "fixture.py", _ => cancel.Cancel(), "A10", cancel.Token)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        throw new Exception("Expected cancellation");
+    }
+    catch (BridgeFailure e) when (e.Code == "cancel:Terminated") { }
     var log = File.ReadAllText(run.LogPath);
-    if (log.Contains("synthetic") || log.Contains("exclude-test") || !log.Contains("execute:node7.OutOfMemoryError"))
+    if (log.Contains("synthetic") || log.Contains("exclude-test") ||
+        !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123"))
         throw new Exception("Diagnostics");
     foreach (string line in File.ReadLines(run.LogPath)) using (JsonDocument.Parse(line)) { }
     Console.WriteLine("Client checks passed");

@@ -45,17 +45,66 @@ dotnet run --file Checks.cs
 `%LOCALAPPDATA%\AnimaStudio\generation.json` にコピー（親フォルダーがなければ作成）すると起動時に読み込む。
 正プロンプトは必須。幅・高さは64〜2048の8の倍数、Steps は1〜100、CFG は0〜100（小数点はピリオド）。
 Seed は -1 で毎回ランダム、固定するなら表示された非負整数を入力する。
-Generate でプレビューし、次の生成前に Save PNG で「ピクチャ」内の AnimaStudio へ保存する。
-同期フォルダーになっていないか確認すること。
+サンプラーは **Sampler** で選ぶ。起動時の選択は `generation.json` の `"sampler": "euler_ancestral"` で設定でき、
+未指定なら `euler_ancestral`。ほかに `euler`、`dpmpp_2m`、従来の `er_sde` を選べる。
+画面での変更はその起動中だけ有効で、設定ファイルは書き換えない。設定ファイルを編集した場合は再起動する。
+既存の Modal App で選択を反映させるには、更新後の `server.py` を再デプロイする（モデルの再準備は不要）。
+
+**GPU** は Default（デプロイ時の設定）、L4、A10、L40S、A100-40GB、A100-80GB、H100 から選ぶ。
+選択は `%LOCALAPPDATA%\AnimaStudio\gpu.txt` に保存し、次の Generate でのみ適用する。
+Default 以外は [Cls.with_options](https://modal.com/docs/reference/modal.Cls#with_options) で指定するため、GPU 変更だけなら再デプロイ不要。
+容量は VRAM、金額は [Modal 料金表](https://modal.com/pricing) の GPU 単体の概算米ドル時給（2026-12-23 確認、固定表示）。CPU・メモリ等は別料金。
+表示・診断の GPU は要求値であり実際の割り当て結果ではない。
+
+Call ID が表示されたら **Cancel** でその呼び出しの停止を要求できる。
+停止確認後、例として L4 から A10 に変え、入力を維持したまま再生成できる（Seed が -1 なら再抽選）。
+停止未確認や失敗の場合は、再送前に必ず Dashboard で対象の終了を確認する。自動再送はしない。
+
+**Generate** で生成すると、取得した画像が自動でプレビューに表示される。
+**Save PNG As…** を押し、Windows の保存ダイアログで保存先とファイル名を選ぶ。
+ダイアログをキャンセルしてもプレビューは残り、次の生成を始めるかアプリを閉じるまでは再度保存できる。
+
+**Open Modal Dashboard** は生成中も利用できる。Modal が受理すると画面に Call ID が表示される。
+エラー時は **Copy Diagnostics** でエラーコード・対象環境と App・要求 ID・取得できた Call ID をコピーできる。
+ボタンが使えない場合は読み取り専用の Diagnostics 欄から選択してコピーする。
+受理は GPU の割り当てや実行開始を意味しないので、割り当てやキャンセルの結果は Dashboard で確認する。
+`ANIMA_MODAL_WORKSPACE` にワークスペースの URL 上の名前を設定すると対象 App を直接開く。
+未設定なら Modal のアプリ一覧を開く。環境は `ANIMA_MODAL_ENVIRONMENT`（既定 `main`）、
+App 名は `ANIMA_MODAL_APP`（既定 `anima-studio`）で、呼び出し先と管理画面の両方に使われる。
+
+既存のキューに影響させず GUI を検証する場合は、既存 Volume を使う別名 App をデプロイし、
+GUI の接続先をその名前にする。L40S で試す例（ワークスペース名は自分のものに置換）：
+
+```powershell
+$env:ANIMA_DEPLOY_GPU = 'L40S'
+.venv\Scripts\modal deploy --env main --name anima-studio-gui-check server.py
+Remove-Item Env:ANIMA_DEPLOY_GPU
+$env:ANIMA_MODAL_APP = 'anima-studio-gui-check'
+$env:ANIMA_MODAL_ENVIRONMENT = 'main'
+$env:ANIMA_MODAL_WORKSPACE = 'your-workspace'
+dotnet run --file Studio.cs
+```
+
+検証後、不要になった別名 App は停止する。元 App の待機要求は別 App のデプロイでは取り消されない。
 
 入力は標準入力経由で渡し、画像と入力は Modal 側でも処理される。クラウドへ送れない情報は入力しない。
 PNG へのワークフロー埋め込みは無効。アプリのログは
 `%LOCALAPPDATA%\AnimaStudio\events.jsonl`。発生時刻・要求 ID・工程・経過ミリ秒・結果を記録し、
-本文・認証・画像・子プロセスの生ログは出さない。lookup は認証とデプロイ先、remote は呼び出し、
-startup は ComfyUI 起動、submit はグラフ受付、history / execute は実行、read は PNG 読取を確認。
-Modal 側ログの id はハイフンなし。公開前にログや設定を差分に含めていないか確認する。
+本文・認証・画像・子プロセスの生ログは出さない。lookup はデプロイ先の解決、method は生成メソッドの解決、enqueue はリクエスト受付、
+remote は結果待ち。enqueue に記録する Modal 呼び出し ID (`fc-…`) で、Modal 側の実行開始やキュー待ちを確認する。
+lookup で対象が見つからない場合は、同じ認証で環境と App の存在を読み取り専用で確認する。
+環境・App が見つからない場合、App があって Studio の解決に失敗した場合、追加確認も失敗した場合を別のコードで表示する。
+管理画面用のワークスペース設定はリンク先であり、SDK の認証先を切り替えるものではない。
+アプリ側の実行結果と Modal の呼び出し結果は別で、Modal が成功でも画像生成エラーの場合がある。
 
-L4 は最大1コンテナ、アイドル縮退設定15秒。生成処理の上限600秒、クライアントは15分で待機終了。
+Modal 側の構造化ログでは、setup は起動準備、startup は ComfyUI 起動、submit はグラフ受付、
+history / execute はモデル実行、read は PNG 読取を表す。各工程の開始を記録するので強制終了時も最後の工程を照合できる。
+起動失敗時は取得できた範囲で例外種別、ComfyUI 内のコード位置、短い診断コードを追加する。
+Modal 側ログの要求 ID はハイフンなし。公開前にログや設定を差分に含めていないか確認する。
+
+既定は L4、最大1コンテナ、アイドル縮退設定15秒。GPU 指定ごとに独立してスケールするため、全構成合計で1台には制限されない。
+生成処理の上限600秒、クライアントは15分で待機終了。
+ブリッジは結果を14分待ち、タイムアウト時には対象の呼び出しにキャンセルを送る。
 画面を閉じたり待機が終了してもリモート停止は保証されない。再送前に Dashboard で実行状況を確認する。
 初回と連続生成で各1枚を保存し、画像・所要時間・縮退後の利用額を確認。
 月額はコールド起動込みのセッション単価×月の回数にビルド・保管などの費用を足して判断する。
