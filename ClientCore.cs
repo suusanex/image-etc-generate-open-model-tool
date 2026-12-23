@@ -43,6 +43,29 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
 
 record Entry(DateTimeOffset Time, Guid Id, string Stage, long Ms, string Result);
 
+record ModalSettings(string? ModalApp = null, string? ModalEnvironment = null, string? ModalWorkspace = null);
+
+record ModalTarget(string App = "anima-studio", string Environment = "main", string? Workspace = null)
+{
+    public static ModalTarget Resolve(ModalSettings? settings,
+        string? envApp, string? envEnvironment, string? envWorkspace)
+    {
+        static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        return new(
+            Clean(envApp) ?? Clean(settings?.ModalApp) ?? "anima-studio",
+            Clean(envEnvironment) ?? Clean(settings?.ModalEnvironment) ?? "main",
+            Clean(envWorkspace) ?? Clean(settings?.ModalWorkspace));
+    }
+
+    public static ModalTarget FromEnvironment(ModalSettings? settings = null) =>
+        Resolve(settings,
+            System.Environment.GetEnvironmentVariable("ANIMA_MODAL_APP"),
+            System.Environment.GetEnvironmentVariable("ANIMA_MODAL_ENVIRONMENT"),
+            System.Environment.GetEnvironmentVariable("ANIMA_MODAL_WORKSPACE"));
+
+    public Uri Dashboard => ModalDashboard.Address(Workspace, Environment, App);
+}
+
 static class ModalDashboard
 {
     public static Uri Address(string? workspace, string? environment, string? app)
@@ -96,6 +119,7 @@ sealed class BridgeFailure(string code) : IOException(code)
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(Parameters))]
+[JsonSerializable(typeof(ModalSettings))]
 [JsonSerializable(typeof(Entry))]
 partial class Wire : JsonSerializerContext;
 
@@ -110,6 +134,14 @@ class Session(string root)
         Directory.CreateDirectory(root);
         var entry = new Entry(DateTimeOffset.UtcNow, Id, stage, elapsed.ElapsedMilliseconds, result);
         File.AppendAllText(LogPath, JsonSerializer.Serialize(entry, Wire.Default.Entry) + Environment.NewLine);
+    }
+
+    public ModalSettings? LoadSettings()
+    {
+        string path = Path.Combine(root, "settings.json");
+        return File.Exists(path)
+            ? JsonSerializer.Deserialize(File.ReadAllBytes(path), Wire.Default.ModalSettings) ?? throw new JsonException()
+            : null;
     }
 
     public Parameters Load()
@@ -135,16 +167,22 @@ class Session(string root)
     }
 
     public async Task<byte[]> Generate(Parameters input, string script = "bridge.py", Action<string>? onCall = null,
-        string gpu = "Default", CancellationToken cancel = default)
+        string gpu = "Default", CancellationToken cancel = default, ModalTarget? target = null)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(input.Resolve(), Wire.Default.Parameters);
         Log("bridge", $"Start:{gpu}");
-        using var child = Process.Start(new ProcessStartInfo(@".venv\Scripts\python.exe")
+        var startInfo = new ProcessStartInfo(@".venv\Scripts\python.exe")
         {
             ArgumentList = { script, Id.ToString("N"), gpu },
             CreateNoWindow = true, UseShellExecute = false, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true
-        })!;
+        };
+        if (target is not null)
+        {
+            startInfo.Environment["ANIMA_MODAL_APP"] = target.App;
+            startInfo.Environment["ANIMA_MODAL_ENVIRONMENT"] = target.Environment;
+        }
+        using var child = Process.Start(startInfo)!;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(15));
         using var registration = timeout.Token.Register(() =>
         {

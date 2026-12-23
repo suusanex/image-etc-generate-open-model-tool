@@ -33,12 +33,7 @@ sealed class Studio : Component
     string? diagnostics;
     string copyStatus = "";
     string saveStatus = "";
-    static readonly string ModalApp = Environment.GetEnvironmentVariable("ANIMA_MODAL_APP") is { Length: > 0 } app
-        ? app : "anima-studio";
-    static readonly string ModalEnvironment = Environment.GetEnvironmentVariable("ANIMA_MODAL_ENVIRONMENT") is { Length: > 0 } env
-        ? env : "main";
-    static readonly string? DashboardWorkspace = Environment.GetEnvironmentVariable("ANIMA_MODAL_WORKSPACE");
-    static readonly Uri Dashboard = ModalDashboard.Address(DashboardWorkspace, ModalEnvironment, ModalApp);
+    ModalTarget target = ModalTarget.FromEnvironment();
     byte[]? png;
     BitmapImage? preview;
     bool busy;
@@ -46,6 +41,8 @@ sealed class Studio : Component
 
     public Studio()
     {
+        try { target = ModalTarget.FromEnvironment(run.LoadSettings()); }
+        catch (Exception e) { Fail("config", e); }
         Parameters p;
         try { p = run.Load(); }
         catch (Exception e) { Fail("settings", e); p = new(); }
@@ -70,7 +67,7 @@ sealed class Studio : Component
     {
         status = summary;
         diagnostics = GenerationDiagnostics.Format(summary, code, run.Id, DateTimeOffset.UtcNow,
-            ModalApp, ModalEnvironment, DashboardWorkspace, callId, requestedGpu);
+            target.App, target.Environment, target.Workspace, callId, requestedGpu);
         copyStatus = "";
     }
 
@@ -111,7 +108,7 @@ sealed class Studio : Component
                 cancellation = cancel;
                 status = $"Accepted by Modal; waiting for result. GPU request: {requestedGpu} | Seed: {p.Seed}";
                 refresh();
-            }, gpu: requestedGpu, cancel: cancel.Token);
+            }, gpu: requestedGpu, cancel: cancel.Token, target: target);
             cancellation = null;
             stage = "preview";
             using var stream = new MemoryStream(bytes).AsRandomAccessStream();
@@ -172,7 +169,7 @@ sealed class Studio : Component
         }
         void OpenDashboard()
         {
-            try { Process.Start(new ProcessStartInfo(Dashboard.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
+            try { Process.Start(new ProcessStartInfo(target.Dashboard.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
             catch (Exception e) { Fail("dashboard", e); Refresh(); }
         }
         void CopyDiagnostics()
@@ -236,7 +233,7 @@ sealed class Studio : Component
                 Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
             TextBlock(copyStatus),
             TextBlock(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
-            TextBlock(callId is null ? $"Modal app: {ModalApp}" : $"Modal app: {ModalApp} | Call ID: {callId}"),
+            TextBlock(callId is null ? $"Modal app: {target.App}" : $"Modal app: {target.App} | Call ID: {callId}"),
             diagnostics is null ? TextBlock("") : TextBox(diagnostics).Header("Diagnostics")
                 .IsReadOnly(true).AcceptsReturn(true).Height(185),
             preview is null ? TextBlock("") : VStack(8,

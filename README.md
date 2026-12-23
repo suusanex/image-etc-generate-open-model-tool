@@ -68,9 +68,23 @@ Call ID が表示されたら **Cancel** でその呼び出しの停止を要求
 エラー時は **Copy Diagnostics** でエラーコード・対象環境と App・要求 ID・取得できた Call ID をコピーできる。
 ボタンが使えない場合は読み取り専用の Diagnostics 欄から選択してコピーする。
 受理は GPU の割り当てや実行開始を意味しないので、割り当てやキャンセルの結果は Dashboard で確認する。
-`ANIMA_MODAL_WORKSPACE` にワークスペースの URL 上の名前を設定すると対象 App を直接開く。
-未設定なら Modal のアプリ一覧を開く。環境は `ANIMA_MODAL_ENVIRONMENT`（既定 `main`）、
-App 名は `ANIMA_MODAL_APP`（既定 `anima-studio`）で、呼び出し先と管理画面の両方に使われる。
+接続先の Modal App・環境・管理画面用ワークスペースは、`settings.example.json` を
+`%LOCALAPPDATA%\AnimaStudio\settings.json` にコピーして設定できる。
+
+```json
+{
+  "modalApp": "anima-studio",
+  "modalEnvironment": "main",
+  "modalWorkspace": ""
+}
+```
+
+`modalWorkspace` にワークスペースの URL 上の名前を設定すると対象 App を直接開く。
+未設定なら Modal のアプリ一覧を開く。`modalEnvironment`（既定 `main`）と
+`modalApp`（既定 `anima-studio`）は、呼び出し先と管理画面の両方に使われる。
+環境変数 `ANIMA_MODAL_APP` / `ANIMA_MODAL_ENVIRONMENT` / `ANIMA_MODAL_WORKSPACE` が
+非空で設定されている場合は、一時的な上書きとして `settings.json` より優先される。
+設定ファイルを編集した場合は再起動する。
 
 既存のキューに影響させず GUI を検証する場合は、既存 Volume を使う別名 App をデプロイし、
 GUI の接続先をその名前にする。L40S で試す例（ワークスペース名は自分のものに置換）：
@@ -79,9 +93,12 @@ GUI の接続先をその名前にする。L40S で試す例（ワークスペ�
 $env:ANIMA_DEPLOY_GPU = 'L40S'
 .venv\Scripts\modal deploy --env main --name anima-studio-gui-check server.py
 Remove-Item Env:ANIMA_DEPLOY_GPU
-$env:ANIMA_MODAL_APP = 'anima-studio-gui-check'
-$env:ANIMA_MODAL_ENVIRONMENT = 'main'
-$env:ANIMA_MODAL_WORKSPACE = 'your-workspace'
+# %LOCALAPPDATA%\AnimaStudio\settings.json を設定して起動
+# {
+#   "modalApp": "anima-studio-gui-check",
+#   "modalEnvironment": "main",
+#   "modalWorkspace": "your-workspace"
+# }
 dotnet run --file Studio.cs
 ```
 

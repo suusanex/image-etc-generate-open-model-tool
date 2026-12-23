@@ -7,6 +7,20 @@ string root = Directory.CreateTempSubdirectory().FullName;
 try
 {
     var run = new Session(root);
+    if (run.LoadSettings() is not null) throw new Exception("Missing settings.json");
+    var defaultTarget = ModalTarget.Resolve(null, null, null, null);
+    if (defaultTarget != new ModalTarget("anima-studio", "main", null)) throw new Exception("Default modal target");
+    string settingsPath = Path.Combine(root, "settings.json");
+    File.Copy("settings.example.json", settingsPath);
+    if (ModalTarget.Resolve(run.LoadSettings(), null, null, null) != defaultTarget) throw new Exception("Settings template");
+    File.WriteAllText(settingsPath, """{"modalApp":" config-app ","modalEnvironment":" config-env ","modalWorkspace":" sample "}""");
+    var loadedTarget = ModalTarget.Resolve(run.LoadSettings(), null, null, null);
+    if (loadedTarget != new ModalTarget("config-app", "config-env", "sample") ||
+        loadedTarget.Dashboard.AbsoluteUri != "https://modal.com/apps/sample/config-env/deployed/config-app")
+        throw new Exception("Modal target from settings");
+    if (ModalTarget.Resolve(run.LoadSettings(), "override-app", " ", "") !=
+        new ModalTarget("override-app", "config-env", "sample"))
+        throw new Exception("Environment override precedence");
     if (run.LoadGpu() != 0) throw new Exception("Deployment default");
     int a10 = Array.FindIndex(Gpu.Options, g => g.Id == "A10");
     run.SaveGpu(a10);
@@ -30,6 +44,7 @@ try
     string? call = null;
     var bytes = await run.Generate(p, "fixture.py", id => call = id);
     if (call != "fc-fixture0123") throw new Exception("Live call ID");
+    await run.Generate(p with { Seed = 46 }, "fixture.py", target: loadedTarget);
     if (ModalDashboard.Address("sample", "main", "test-app").AbsoluteUri !=
         "https://modal.com/apps/sample/main/deployed/test-app" ||
         ModalDashboard.Address("sample", "main", "../test-app").AbsoluteUri != "https://modal.com/apps")

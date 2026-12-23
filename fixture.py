@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import sys
 
 p = json.loads(sys.stdin.buffer.readline())
@@ -18,6 +19,9 @@ if p["seed"] == 45:
 if p["seed"] == 42:
     sys.stdout.write("execute:node7.OutOfMemoryError")
     sys.exit(1)
+if p["seed"] == 46:
+    assert os.environ.get("ANIMA_MODAL_APP") == "config-app"
+    assert os.environ.get("ANIMA_MODAL_ENVIRONMENT") == "config-env"
 if p["seed"] == 43:
     sys.stdout.write("remote:WaitTimeoutCancelRequested")
     sys.exit(1)
