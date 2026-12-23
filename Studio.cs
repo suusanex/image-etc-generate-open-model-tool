@@ -14,6 +14,7 @@ using static Microsoft.UI.Reactor.Factories;
 using Microsoft.UI.Xaml.Media.Imaging;
 using System.Globalization;
 using System.Diagnostics;
+using Windows.ApplicationModel.DataTransfer;
 
 ReactorApp.Run<Studio>("Anima Studio", width: 880, height: 870);
 
@@ -24,12 +25,14 @@ sealed class Studio : Component
     string prompt, negative, width, height, seed, steps, cfg;
     string status = "Ready";
     string? callId;
+    string? diagnostics;
+    string copyStatus = "";
     static readonly string ModalApp = Environment.GetEnvironmentVariable("ANIMA_MODAL_APP") is { Length: > 0 } app
         ? app : "anima-studio";
-    static readonly Uri Dashboard = ModalDashboard.Address(
-        Environment.GetEnvironmentVariable("ANIMA_MODAL_WORKSPACE"),
-        Environment.GetEnvironmentVariable("ANIMA_MODAL_ENVIRONMENT") is { Length: > 0 } env ? env : "main",
-        ModalApp);
+    static readonly string ModalEnvironment = Environment.GetEnvironmentVariable("ANIMA_MODAL_ENVIRONMENT") is { Length: > 0 } env
+        ? env : "main";
+    static readonly string? DashboardWorkspace = Environment.GetEnvironmentVariable("ANIMA_MODAL_WORKSPACE");
+    static readonly Uri Dashboard = ModalDashboard.Address(DashboardWorkspace, ModalEnvironment, ModalApp);
     byte[]? png;
     BitmapImage? preview;
     bool busy;
@@ -48,11 +51,21 @@ sealed class Studio : Component
         cfg = p.Cfg.ToString(CultureInfo.InvariantCulture);
     }
 
+    void ReportFailure(string summary, string code)
+    {
+        status = summary;
+        diagnostics = GenerationDiagnostics.Format(summary, code, run.Id, DateTimeOffset.UtcNow,
+            ModalApp, ModalEnvironment, DashboardWorkspace, callId);
+        copyStatus = "";
+    }
+
     void Fail(string stage, Exception error)
     {
-        status = $"{stage}: {error.GetType().Name} — {run.LogPath}";
-        try { run.Log(stage, $"{error.GetType().Name}:{error.HResult}"); }
-        catch (Exception) { status += " (log unavailable)"; }
+        string code = $"{stage}:{error.GetType().Name}:0x{error.HResult:X8}";
+        string summary = $"Operation failed: {stage}.";
+        try { run.Log(stage, code); }
+        catch (Exception) { summary += " (log unavailable)"; }
+        ReportFailure(summary, code);
     }
 
     async Task Generate(Action refresh)
@@ -60,6 +73,8 @@ sealed class Studio : Component
         if (busy) return;
         busy = true;
         callId = null;
+        diagnostics = null;
+        copyStatus = "";
         png = null;
         preview = null;
         run = new(Root);
@@ -88,15 +103,15 @@ sealed class Studio : Component
         }
         catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested")
         {
-            status = "Wait timed out. Cancellation requested, not confirmed. Check Modal before retrying.";
+            ReportFailure("Wait timed out. Cancellation requested, not confirmed. Check Modal before retrying.", e.Code);
         }
         catch (OperationCanceledException)
         {
-            status = "Local wait timed out. Remote state unknown. Check Modal before retrying.";
+            ReportFailure("Local wait timed out. Remote state unknown. Check Modal before retrying.", "bridge:LocalWaitTimeout");
         }
         catch (BridgeFailure e)
         {
-            status = $"Generation failed: {e.Code}. Check Modal if the call is still pending.";
+            ReportFailure(GenerationDiagnostics.Guidance(e.Code), e.Code);
         }
         catch (Exception e) { Fail(stage, e); }
         finally { busy = false; refresh(); }
@@ -110,6 +125,23 @@ sealed class Studio : Component
         {
             try { Process.Start(new ProcessStartInfo(Dashboard.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
             catch (Exception e) { Fail("dashboard", e); Refresh(); }
+        }
+        void CopyDiagnostics()
+        {
+            if (diagnostics is not { } text) return;
+            try
+            {
+                var data = new DataPackage();
+                data.SetText(text);
+                Clipboard.SetContent(data);
+                Clipboard.Flush();
+                copyStatus = "Diagnostics copied.";
+            }
+            catch (Exception)
+            {
+                copyStatus = "Clipboard unavailable. Select and copy the diagnostics text.";
+            }
+            Refresh();
         }
         void Save()
         {
@@ -133,9 +165,13 @@ sealed class Studio : Component
                 TextBox(seed, v => seed = v).Header("Seed (-1: random)").Width(220)),
             HStack(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy),
                 Button("Save PNG", Save).IsEnabled(png != null),
-                Button("Open Modal Dashboard", OpenDashboard)),
+                Button("Open Modal Dashboard", OpenDashboard),
+                Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
+            TextBlock(copyStatus),
             TextBlock(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
             TextBlock(callId is null ? $"Modal app: {ModalApp}" : $"Modal app: {ModalApp} | Call ID: {callId}"),
+            diagnostics is null ? TextBlock("") : TextBox(diagnostics).Header("Diagnostics")
+                .IsReadOnly(true).AcceptsReturn(true).Height(185),
             preview is null ? TextBlock("") : Border(TextBlock("")).Background(new Microsoft.UI.Xaml.Media.ImageBrush { ImageSource = preview, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }).AutomationName("Preview").Height(420)
         ).Padding(20));
     }

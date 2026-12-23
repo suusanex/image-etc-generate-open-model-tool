@@ -6,6 +6,9 @@ p = json.load(sys.stdin.buffer)
 assert p["prompt"] == "synthetic-検査" and p["negative"] == "exclude-test"
 assert p["seed"] >= 0 and len(sys.argv[1]) == 32
 print(p, file=sys.stderr)
+if p["seed"] == 44:
+    sys.stdout.write("lookup:AppNotFound")
+    sys.exit(1)
 print("ANIMA_CALL fc-fixture0123", file=sys.stderr)
 if p["seed"] == 42:
     sys.stdout.write("execute:node7.OutOfMemoryError")

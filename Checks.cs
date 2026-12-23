@@ -31,6 +31,19 @@ try
     catch (BridgeFailure e) when (e.Code == "execute:node7.OutOfMemoryError") { }
     try { await run.Generate(p with { Seed = 43 }, "fixture.py"); throw new Exception("Expected timeout"); }
     catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested") { }
+    call = null;
+    try { await run.Generate(p with { Seed = 44 }, "fixture.py", id => call = id); throw new Exception("Expected lookup failure"); }
+    catch (BridgeFailure e) when (e.Code == "lookup:AppNotFound")
+    {
+        string summary = GenerationDiagnostics.Guidance(e.Code);
+        string report = GenerationDiagnostics.Format(summary, e.Code, run.Id, DateTimeOffset.UnixEpoch,
+            "test-app", "main", "sample", call);
+        if (call is not null || !summary.Contains("No generation was submitted.") ||
+            !report.Contains("lookup:AppNotFound") || !report.Contains("Modal app: test-app") ||
+            !report.Contains("Modal environment: main") || !report.Contains(run.Id.ToString("N")) ||
+            !report.Contains("Modal Call ID: (not recorded)") || report.Contains(p.Prompt))
+            throw new Exception("Copyable lookup diagnostics");
+    }
     var log = File.ReadAllText(run.LogPath);
     if (log.Contains("synthetic") || log.Contains("exclude-test") ||
         !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123"))

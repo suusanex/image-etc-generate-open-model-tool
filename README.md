@@ -49,6 +49,8 @@ Generate でプレビューし、次の生成前に Save PNG で「ピクチャ�
 同期フォルダーになっていないか確認すること。
 
 **Open Modal Dashboard** は生成中も利用できる。Modal が受理すると画面に Call ID が表示される。
+エラー時は **Copy Diagnostics** でエラーコード・対象環境と App・要求 ID・取得できた Call ID をコピーできる。
+ボタンが使えない場合は読み取り専用の Diagnostics 欄から選択してコピーする。
 受理は GPU の割り当てや実行開始を意味しないので、割り当てやキャンセルの結果は Dashboard で確認する。
 `ANIMA_MODAL_WORKSPACE` にワークスペースの URL 上の名前を設定すると対象 App を直接開く。
 未設定なら Modal のアプリ一覧を開く。環境は `ANIMA_MODAL_ENVIRONMENT`（既定 `main`）、
@@ -72,8 +74,11 @@ dotnet run --file Studio.cs
 入力は標準入力経由で渡し、画像と入力は Modal 側でも処理される。クラウドへ送れない情報は入力しない。
 PNG へのワークフロー埋め込みは無効。アプリのログは
 `%LOCALAPPDATA%\AnimaStudio\events.jsonl`。発生時刻・要求 ID・工程・経過ミリ秒・結果を記録し、
-本文・認証・画像・子プロセスの生ログは出さない。lookup は認証とデプロイ先、enqueue はリクエスト受付、
+本文・認証・画像・子プロセスの生ログは出さない。lookup はデプロイ先の解決、method は生成メソッドの解決、enqueue はリクエスト受付、
 remote は結果待ち。enqueue に記録する Modal 呼び出し ID (`fc-…`) で、Modal 側の実行開始やキュー待ちを確認する。
+lookup で対象が見つからない場合は、同じ認証で環境と App の存在を読み取り専用で確認する。
+環境・App が見つからない場合、App があって Studio の解決に失敗した場合、追加確認も失敗した場合を別のコードで表示する。
+管理画面用のワークスペース設定はリンク先であり、SDK の認証先を切り替えるものではない。
 アプリ側の実行結果と Modal の呼び出し結果は別で、Modal が成功でも画像生成エラーの場合がある。
 
 Modal 側の構造化ログでは、setup は起動準備、startup は ComfyUI 起動、submit はグラフ受付、

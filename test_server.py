@@ -37,6 +37,27 @@ class Checks(unittest.TestCase):
                          (None, "remote", "WaitTimeoutCancelRequested"))
         pending.cancel.assert_called_once_with()
 
+    @patch("bridge.modal.App.lookup")
+    @patch("bridge.Environment.from_name")
+    @patch("bridge.modal.Cls.from_name")
+    def test_bridge_lookup_diagnostics(self, cls, environment, app):
+        cls.return_value.hydrate.side_effect = bridge.NotFoundError("private-lookup-message")
+        with patch.dict("os.environ", {"ANIMA_MODAL_APP": "test-app", "ANIMA_MODAL_ENVIRONMENT": "test-env"}):
+            environment.return_value.hydrate.side_effect = bridge.NotFoundError("private-environment-message")
+            self.assertEqual(bridge.call("id", self.p), (None, "lookup", "EnvironmentNotFound"))
+            app.assert_not_called()
+            environment.return_value.hydrate.side_effect = None
+            app.side_effect = bridge.NotFoundError("private-app-message")
+            self.assertEqual(bridge.call("id", self.p), (None, "lookup", "AppNotFound"))
+            cls.assert_called_with("test-app", "Studio", environment_name="test-env")
+            environment.assert_called_with("test-env")
+            app.assert_called_with("test-app", environment_name="test-env", create_if_missing=False)
+            app.side_effect = None
+            self.assertEqual(bridge.call("id", self.p), (None, "lookup", "StudioLookupNotFound.AppExists"))
+            app.side_effect = ConnectionError("private-app-message")
+            self.assertEqual(bridge.call("id", self.p), (None, "lookup", "StudioLookupNotFound.AppCheckConnectionError"))
+            cls.return_value.assert_not_called()
+
     def test_startup_trace(self):
         trace = server.StartupTrace(BytesIO(
             b'  File "/comfy/main.py", line 37, in <module>\n'

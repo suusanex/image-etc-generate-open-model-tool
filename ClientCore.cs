@@ -32,6 +32,34 @@ static class ModalDashboard
     }
 }
 
+static class GenerationDiagnostics
+{
+    public static string Guidance(string code) => code switch
+    {
+        "lookup:EnvironmentNotFound" => "Modal environment not found for the active credentials. Check the environment and signed-in workspace. No generation was submitted.",
+        "lookup:AppNotFound" => "Modal app not found in the target environment for the active credentials. Check the deployed app name and signed-in workspace. No generation was submitted.",
+        "lookup:StudioLookupNotFound.AppExists" => "The Modal app exists, but the Studio class or its backing function could not be found. Check the deployment. No generation was submitted.",
+        _ when code.StartsWith("lookup:", StringComparison.Ordinal) =>
+            "Modal could not resolve the deployment. Check the diagnostic code and target. No generation was submitted.",
+        _ when code.StartsWith("method:", StringComparison.Ordinal) =>
+            "Modal could not resolve Studio.generate. Check the deployment. No generation was submitted.",
+        _ => "Generation failed. Check diagnostics and use the Call ID, if available, to verify the remote state."
+    };
+
+    public static string Format(string summary, string code, Guid requestId, DateTimeOffset time,
+        string app, string environment, string? dashboardWorkspace, string? callId) =>
+        string.Join(Environment.NewLine,
+            summary,
+            $"Error: {code}",
+            $"Time (UTC): {time.UtcDateTime:O}",
+            $"Request ID: {requestId:N}",
+            $"Modal app: {app}",
+            $"Modal environment: {environment}",
+            $"Dashboard workspace: {dashboardWorkspace ?? "(not configured)"}",
+            "Modal target: Studio.generate",
+            $"Modal Call ID: {callId ?? "(not recorded)"}");
+}
+
 sealed class BridgeFailure(string code) : IOException(code)
 {
     public string Code { get; } = code;
@@ -95,7 +123,7 @@ class Session(string root)
         if (child.ExitCode != 0)
         {
             string code = System.Text.Encoding.ASCII.GetString(bytes);
-            code = Regex.IsMatch(code, @"\A(input|lookup|enqueue|remote|cancel|setup|startup|submit|history|execute|read):[A-Za-z0-9_.-]{1,120}\z")
+            code = Regex.IsMatch(code, @"\A(input|lookup|method|enqueue|remote|cancel|setup|startup|submit|history|execute|read):[A-Za-z0-9_.-]{1,120}\z")
                 ? code : "Unknown";
             Log("bridge", $"Exit{child.ExitCode}:{code}");
             throw new BridgeFailure(code);
