@@ -13,6 +13,7 @@ using Microsoft.UI.Reactor;
 using Microsoft.UI.Reactor.Core;
 using static Microsoft.UI.Reactor.Factories;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Controls = Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.Storage.Pickers;
 using System.Globalization;
 using System.Diagnostics;
@@ -271,10 +272,14 @@ sealed class Studio : Component
             catch (Exception e) { Fail("save", e); }
             finally { saving = false; Refresh(); }
         }
+        static Element PromptBox(string label, string value, Action<string> change, double minHeight) =>
+            TextBox(value, change).Header(label).AcceptsReturn(true).TextWrapping().MinHeight(minHeight)
+                .Set(box => Controls.ScrollViewer.SetHorizontalScrollBarVisibility(box, Controls.ScrollBarVisibility.Disabled));
+
         return ScrollViewer(VStack(10,
             TextBlock("Anima Aesthetic 1.1"),
-            TextBox(prompt, v => prompt = v).Header("Prompt").AcceptsReturn(true).Height(96),
-            TextBox(negative, v => negative = v).Header("Negative prompt").AcceptsReturn(true).Height(72),
+            PromptBox("Prompt", prompt, v => prompt = v, 96),
+            PromptBox("Negative prompt", negative, v => negative = v, 72),
             HStack(8,
                 TextBox(width, v => width = v).Header("Width").Width(95),
                 TextBox(height, v => height = v).Header("Height").Width(95),
