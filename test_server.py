@@ -24,6 +24,17 @@ class Checks(unittest.TestCase):
                 if isinstance(value, list):
                     self.assertIn(value[0], graph)
 
+    def test_workflow_sampler(self):
+        self.p.pop("sampler")
+        self.assertEqual(server.workflow(self.p)["7"]["inputs"]["sampler_name"], "euler_ancestral")
+        for sampler in ("euler_ancestral", "euler", "dpmpp_2m", "er_sde"):
+            with self.subTest(sampler=sampler):
+                inputs = server.workflow({**self.p, "sampler": sampler})["7"]["inputs"]
+                self.assertEqual(inputs["sampler_name"], sampler)
+                self.assertEqual(inputs["scheduler"], "simple")
+        with self.assertRaisesRegex(ValueError, "Unsupported sampler"):
+            server.workflow({**self.p, "sampler": "unsupported"})
+
     @patch("bridge.modal.Cls.from_name")
     def test_bridge(self, lookup):
         spawn = lookup.return_value.return_value.generate.spawn
@@ -83,7 +94,8 @@ class Checks(unittest.TestCase):
                   "outputs": {"9": {"images": [{"filename": "a.png"}]}}}
         api.side_effect = [{}, {"prompt_id": "job"}, {"job": result}]
         with patch.object(Path, "read_bytes", return_value=b"png"), patch.object(Path, "unlink"):
-            self.assertEqual(studio.generate.local(rid, self.p)[0], b"png")
+            self.assertEqual(studio.generate.local(rid, {**self.p, "sampler": "er_sde"})[0], b"png")
+        self.assertEqual(api.call_args_list[1].args[1]["prompt"]["7"]["inputs"]["sampler_name"], "er_sde")
         self.assertIn("--disable-all-custom-nodes", popen.call_args.args[0])
         result["status"] = {"status_str": "error", "messages": [
             ["execution_error", {"exception_type": "OutOfMemoryError", "node_id": "7",

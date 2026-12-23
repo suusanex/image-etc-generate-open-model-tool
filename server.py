@@ -39,6 +39,10 @@ image = (base.apt_install("git", "libgl1", "libglib2.0-0")
 
 
 def workflow(p):
+    sampler = p.get("sampler", "euler_ancestral")
+    if sampler not in ("euler_ancestral", "euler", "dpmpp_2m", "er_sde"):
+        raise ValueError("Unsupported sampler")
+
     def node(kind, **inputs):
         return {"class_type": kind, "inputs": inputs}
 
@@ -51,7 +55,7 @@ def workflow(p):
         "6": node("EmptyLatentImage", width=p["width"], height=p["height"], batch_size=1),
         "7": node("KSampler", model=["1", 0], positive=["4", 0], negative=["5", 0],
                   latent_image=["6", 0], seed=p["seed"], steps=p["steps"], cfg=p["cfg"],
-                  sampler_name="er_sde", scheduler="simple", denoise=1.0),
+                  sampler_name=sampler, scheduler="simple", denoise=1.0),
         "8": node("VAEDecode", samples=["7", 0], vae=["3", 0]),
         "9": node("SaveImage", images=["8", 0], filename_prefix="result"),
     }
@@ -141,6 +145,7 @@ class Studio:
         try:
             if rid == "invalid":
                 raise ValueError()
+            graph = workflow(params)
             if modal.is_local():
                 raise RuntimeError("ComfyUI requires the deployed Modal container")
             if self.process is None or self.process.poll() is not None:
@@ -173,7 +178,6 @@ class Studio:
                     time.sleep(1)
             self.trace.ready = True
             enter("submit")
-            graph = workflow(params)
             graph["9"]["inputs"]["filename_prefix"] = "result_" + request_id
             job = api("prompt", {"prompt": graph})["prompt_id"]
             enter("history")

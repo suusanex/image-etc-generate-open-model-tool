@@ -45,8 +45,13 @@ dotnet run --file Checks.cs
 `%LOCALAPPDATA%\AnimaStudio\generation.json` にコピー（親フォルダーがなければ作成）すると起動時に読み込む。
 正プロンプトは必須。幅・高さは64〜2048の8の倍数、Steps は1〜100、CFG は0〜100（小数点はピリオド）。
 Seed は -1 で毎回ランダム、固定するなら表示された非負整数を入力する。
-Generate でプレビューし、次の生成前に Save PNG で「ピクチャ」内の AnimaStudio へ保存する。
-同期フォルダーになっていないか確認すること。
+サンプラーは **Sampler** で選ぶ。起動時の選択は `generation.json` の `"sampler": "euler_ancestral"` で設定でき、
+未指定なら `euler_ancestral`。ほかに `euler`、`dpmpp_2m`、従来の `er_sde` を選べる。
+画面での変更はその起動中だけ有効で、設定ファイルは書き換えない。設定ファイルを編集した場合は再起動する。
+既存の Modal App で選択を反映させるには、更新後の `server.py` を再デプロイする（モデルの再準備は不要）。
+**Generate** で生成すると、取得した画像が自動でプレビューに表示される。
+**Save PNG As…** を押し、Windows の保存ダイアログで保存先とファイル名を選ぶ。
+ダイアログをキャンセルしてもプレビューは残り、次の生成を始めるかアプリを閉じるまでは再度保存できる。
 
 **Open Modal Dashboard** は生成中も利用できる。Modal が受理すると画面に Call ID が表示される。
 エラー時は **Copy Diagnostics** でエラーコード・対象環境と App・要求 ID・取得できた Call ID をコピーできる。

@@ -3,8 +3,15 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
+static class Samplers
+{
+    public const string Default = "euler_ancestral";
+    // 固定版 ComfyUI の標準サンプラーから、GUI とサーバーで許可する候補を揃える。
+    public static readonly string[] Names = [Default, "euler", "dpmpp_2m", "er_sde"];
+}
+
 record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
-    int Height = 1024, long Seed = -1, int Steps = 30, double Cfg = 4)
+    int Height = 1024, long Seed = -1, int Steps = 30, double Cfg = 4, string Sampler = Samplers.Default)
 {
     public Parameters Resolve()
     {
@@ -13,6 +20,8 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
             !Size(Width) || !Size(Height) || Seed < -1 || Steps is < 1 or > 100 ||
             !double.IsFinite(Cfg) || Cfg is < 0 or > 100)
             throw new ArgumentException();
+        if (!Samplers.Names.Contains(Sampler))
+            throw new ArgumentException("Unsupported sampler.", nameof(Sampler));
         return Seed == -1 ? this with { Seed = Random.Shared.NextInt64() } : this;
     }
 }
@@ -153,12 +162,11 @@ class Session(string root)
         }
     }
 
-    public string Save(byte[] png, string folder)
+    public async Task SaveAsync(byte[] png, string path)
     {
-        Directory.CreateDirectory(folder);
-        string path = Path.Combine(folder, $"{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.png");
-        using (var file = new FileStream(path, FileMode.CreateNew)) file.Write(png);
+        if (!Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Expected an absolute .png path.", nameof(path));
+        await File.WriteAllBytesAsync(path, png);
         Log("save", "Saved");
-        return path;
     }
 }
