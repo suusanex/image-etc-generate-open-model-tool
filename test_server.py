@@ -1,5 +1,7 @@
 from io import BytesIO
 import json
+import subprocess
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -72,6 +74,38 @@ class Checks(unittest.TestCase):
                 pending.cancel.assert_called_once_with()
             finally:
                 done.set()
+
+    def test_bridge_pipe(self):
+        # 実際の入口と標準入出力を使い、Modal 呼び出しだけを置き換える。
+        code = """
+import runpy, sys, time
+from unittest.mock import Mock, patch
+from modal.types import InputStatus
+with patch('modal.Cls.from_name') as lookup:
+    pending = lookup.return_value.return_value.generate.spawn.return_value
+    pending.object_id = 'fc-own'
+    pending.get_call_graph.return_value = [Mock(function_call_id='fc-own', status=InputStatus.TERMINATED)]
+    def result(timeout):
+        if sys.argv[1] == 'cancel':
+            time.sleep(3)
+        return b'png', 'read', None
+    pending.get.side_effect = result
+    runpy.run_path('bridge.py', run_name='__main__')
+"""
+        for mode, data, expected, exit_code in [
+            ("cancel", b"{}\nC", b"cancel:Terminated", 1),
+            ("normal", b"{}\n", b"png", 0),
+        ]:
+            with subprocess.Popen([sys.executable, "-c", code, mode, "Default"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                    self.assertEqual(proc.wait(timeout=10), exit_code)
+                    self.assertEqual(proc.stdout.read(), expected)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
     @patch("bridge.modal.App.lookup")
     @patch("bridge.Environment.from_name")

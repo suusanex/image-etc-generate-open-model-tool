@@ -99,11 +99,14 @@ if __name__ == "__main__":
     try:
         request_id = sys.argv[1]
         gpu = sys.argv[2]
-        params = json.loads(sys.stdin.buffer.readline())
+        # 先読みされた制御文字も同じバッファで読む。待機スレッドが終了時に
+        # sys.stdin のロックを保持しないよう、専用の読み取り口を使う。
+        requests = open(sys.stdin.fileno(), "rb", closefd=False)
+        params = json.loads(requests.readline())
     except (IndexError, ValueError) as error:
         png, step, reason = None, "input", type(error).__name__
     else:
-        png, step, reason = call(request_id, params, gpu=gpu, control=lambda: os.read(sys.stdin.fileno(), 1))
+        png, step, reason = call(request_id, params, gpu=gpu, control=lambda: requests.read(1))
     if reason:
         sys.stdout.buffer.write(f"{step}:{reason}".encode("ascii"))
         sys.exit(1)
