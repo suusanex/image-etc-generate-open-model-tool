@@ -6,6 +6,7 @@ import sys
 p = json.loads(sys.stdin.buffer.readline())
 assert p["prompt"] == "synthetic-検査" and p["negative"] == "exclude-test"
 assert p["sampler"] == "er_sde"
+assert p["keepWarmSeconds"] == (73 if p["seed"] == 46 else 60)
 assert p["seed"] >= 0 and len(sys.argv[1]) == 32
 print(p, file=sys.stderr)
 if p["seed"] == 44:

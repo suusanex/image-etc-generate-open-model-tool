@@ -1,0 +1,103 @@
+using Microsoft.UI.Reactor;
+using Microsoft.UI.Windowing;
+using Microsoft.Windows.AppNotifications;
+using Microsoft.Windows.AppNotifications.Builder;
+using Windows.Graphics.Imaging;
+
+sealed class GenerationNotifications(string root)
+{
+    const string Tag = "generation";
+    AppNotificationManager? manager;
+    string? thumbnail;
+    bool closed;
+
+    public async Task ResetAsync(bool enabled)
+    {
+        var window = ReactorApp.PrimaryWindow;
+        if (window is null || closed) return;
+        bool first = manager is null;
+        if (manager is null)
+        {
+            if (!enabled) return;
+            var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            var candidate = AppNotificationManager.Default;
+            void Activate(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
+            {
+                dispatcher.TryEnqueue(() =>
+                {
+                    if (closed) return;
+                    if (window.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+                        presenter.Restore();
+                    window.Activate();
+                });
+            }
+            candidate.NotificationInvoked += Activate;
+            try { candidate.Register(); }
+            catch { candidate.NotificationInvoked -= Activate; throw; }
+            manager = candidate;
+            window.Closed += (_, _) =>
+            {
+                closed = true;
+                candidate.NotificationInvoked -= Activate;
+                try { _ = candidate.RemoveByTagAsync(Tag); candidate.Unregister(); }
+                catch (Exception) { } // 終了時は通知基盤が停止済みの場合がある。
+                DeleteThumbnail();
+            };
+        }
+        DeleteThumbnail();
+        if (!first) await manager.RemoveByTagAsync(Tag);
+    }
+
+    void DeleteThumbnail()
+    {
+        if (thumbnail is null) return;
+        try { File.Delete(thumbnail); thumbnail = null; }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    async Task<Uri> MakePreviewAsync(byte[] png)
+    {
+        using var input = new MemoryStream(png).AsRandomAccessStream();
+        var decoder = await BitmapDecoder.CreateAsync(input);
+        double scale = Math.Min(1, 480d / Math.Max(decoder.PixelWidth, decoder.PixelHeight));
+        using var output = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+        using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Straight,
+            new BitmapTransform
+            {
+                ScaledWidth = Math.Max(1, (uint)Math.Round(decoder.PixelWidth * scale)),
+                ScaledHeight = Math.Max(1, (uint)Math.Round(decoder.PixelHeight * scale))
+            }, ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
+        encoder.SetSoftwareBitmap(bitmap);
+        await encoder.FlushAsync();
+        if (closed) throw new OperationCanceledException();
+        var path = Path.Combine(root, $"notification-{Guid.NewGuid():N}.png");
+        thumbnail = path;
+        using var reader = output.GetInputStreamAt(0).AsStreamForRead();
+        using var file = File.Create(path);
+        await reader.CopyToAsync(file);
+        return new Uri(path);
+    }
+
+    public async Task<string> ShowAsync(bool enabled, bool includePreview, bool cancelled, byte[]? png, string detail)
+    {
+        var window = ReactorApp.PrimaryWindow;
+        if (closed || manager is null || window is null ||
+            !GenerationFeedback.ShouldNotify(enabled, window.IsActive, cancelled)) return "";
+        var builder = new AppNotificationBuilder()
+            .AddText(png is null ? "Image generation failed" : "Image generation completed")
+            .AddText(detail);
+        string warning = "";
+        if (png is not null && includePreview)
+        {
+            try { builder.SetInlineImage(await MakePreviewAsync(png)); }
+            catch (Exception) { DeleteThumbnail(); warning = "Notification preview unavailable."; }
+        }
+        if (closed || window.IsActive) { DeleteThumbnail(); return ""; }
+        var notification = builder.BuildNotification();
+        notification.Tag = Tag;
+        manager.Show(notification);
+        return warning;
+    }
+}

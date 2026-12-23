@@ -40,6 +40,7 @@ class Checks(unittest.TestCase):
 
     @patch("bridge.modal.Cls.from_name")
     def test_bridge(self, lookup):
+        self.p.pop("keepWarmSeconds")
         spawn = lookup.return_value.return_value.generate.spawn
         pending = spawn.return_value
         pending.object_id = "fc-test"
@@ -54,12 +55,31 @@ class Checks(unittest.TestCase):
 
     @patch("bridge.modal.Cls.from_name")
     def test_gpu_override(self, lookup):
+        self.p.pop("keepWarmSeconds")
         spawn = lookup.return_value.with_options.return_value.return_value.generate.spawn
         spawn.return_value.object_id = "fc-a10"
         spawn.return_value.get.return_value = (b"png", "read", None)
         self.assertEqual(bridge.call("id", self.p, gpu="A10", control=lambda: b"")[0], b"png")
         lookup.return_value.with_options.assert_called_once_with(gpu="A10")
         spawn.assert_called_once_with("id", self.p)
+
+    @patch("bridge.modal.Cls.from_name")
+    def test_keep_warm(self, lookup):
+        spawn = lookup.return_value.with_options.return_value.return_value.generate.spawn
+        spawn.return_value.object_id = "fc-test"
+        spawn.return_value.get.return_value = (b"png", "read", None)
+        for gpu, seconds in [("Default", 2), ("A10", 73), ("L4", 3600)]:
+            self.p["keepWarmSeconds"] = seconds
+            self.assertEqual(bridge.call("id", self.p, gpu=gpu)[0], b"png")
+            options = {"scaledown_window": seconds}
+            if gpu != "Default":
+                options["gpu"] = gpu
+            lookup.return_value.with_options.assert_called_with(**options)
+            self.assertNotIn("keepWarmSeconds", spawn.call_args.args[1])
+        for seconds in (1, 3601, 2.5):
+            self.p["keepWarmSeconds"] = seconds
+            self.assertEqual(bridge.call("id", self.p)[1], "input")
+        self.assertEqual(spawn.call_count, 3)
 
     @patch("bridge.time.sleep")
     def test_manual_cancel(self, sleep):

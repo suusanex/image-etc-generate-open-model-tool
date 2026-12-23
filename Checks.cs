@@ -26,16 +26,29 @@ try
     run.SaveGpu(a10);
     if (new Session(root).LoadGpu() != a10) throw new Exception("GPU persistence");
     var p = run.Load();
+    if (p.KeepWarmSeconds != 60 || run.LoadSettings() is not { NotifyOnCompletion: true, IncludePreview: true })
+        throw new Exception("Feedback defaults");
+    File.WriteAllText(settingsPath, """{"notifyOnCompletion":false,"includePreview":false}""");
+    if (run.LoadSettings() is not { NotifyOnCompletion: false, IncludePreview: false })
+        throw new Exception("Feedback settings");
+    if (GenerationFeedback.Remaining(60, TimeSpan.FromSeconds(12.5)) != 48 ||
+        GenerationFeedback.Remaining(60, TimeSpan.FromSeconds(65)) != 0 ||
+        !GenerationFeedback.ShouldNotify(true, false, false) || GenerationFeedback.ShouldNotify(true, true, false) ||
+        GenerationFeedback.ShouldNotify(true, false, true) || GenerationFeedback.ShouldNotify(false, false, false))
+        throw new Exception("Generation feedback");
     if (p.Width != 1024 || p.Seed != -1 || p.Sampler != "euler_ancestral") throw new Exception("Defaults");
     File.Copy("generation.example.json", Path.Combine(root, "generation.json"));
     if (run.Load() != p) throw new Exception("Template");
     foreach (var bad in new[] { p, p with { Prompt = "x", Width = 65 }, p with { Prompt = "x", Cfg = double.NaN },
+        p with { Prompt = "x", KeepWarmSeconds = 1 }, p with { Prompt = "x", KeepWarmSeconds = 3601 },
         p with { Prompt = "x", Sampler = "unsupported" } })
     {
         try { bad.Resolve(); throw new Exception("Accepted invalid input"); }
         catch (ArgumentException) { }
     }
     string config = Path.Combine(root, "generation.json");
+    File.WriteAllText(config, """{"keepWarmSeconds":73}""");
+    if (run.Load().KeepWarmSeconds != 73) throw new Exception("Keep warm settings");
     File.WriteAllText(config, """{"prompt":"synthetic-検査","negative":"exclude-test"}""");
     if (run.Load().Sampler != "euler_ancestral") throw new Exception("Default for existing settings");
     File.WriteAllText(config, """{"prompt":"synthetic-検査","negative":"exclude-test","sampler":"er_sde"}""");
@@ -44,7 +57,7 @@ try
     string? call = null;
     var bytes = await run.Generate(p, "fixture.py", id => call = id);
     if (call != "fc-fixture0123") throw new Exception("Live call ID");
-    await run.Generate(p with { Seed = 46 }, "fixture.py", target: loadedTarget);
+    await run.Generate(p with { Seed = 46, KeepWarmSeconds = 73 }, "fixture.py", target: loadedTarget);
     if (ModalDashboard.Address("sample", "main", "test-app").AbsoluteUri !=
         "https://modal.com/apps/sample/main/deployed/test-app" ||
         ModalDashboard.Address("sample", "main", "../test-app").AbsoluteUri != "https://modal.com/apps")

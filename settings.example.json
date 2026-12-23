@@ -1,5 +1,7 @@
 {
   "modalApp": "anima-studio",
   "modalEnvironment": "main",
-  "modalWorkspace": ""
+  "modalWorkspace": "",
+  "notifyOnCompletion": true,
+  "includePreview": true
 }

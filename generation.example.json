@@ -6,5 +6,6 @@
   "seed": -1,
   "steps": 30,
   "cfg": 4,
-  "sampler": "euler_ancestral"
+  "sampler": "euler_ancestral",
+  "keepWarmSeconds": 60
 }

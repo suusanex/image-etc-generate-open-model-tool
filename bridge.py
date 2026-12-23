@@ -76,8 +76,17 @@ def call(request_id, params, *, studio=None, wait=14 * 60, gpu="Default", contro
         else:
             studio.hydrate()
         stage = "method"
+        params = params.copy()
+        seconds = params.pop("keepWarmSeconds", None)
+        options = {}
+        if seconds is not None:
+            if type(seconds) is not int or not 2 <= seconds <= 3600:
+                return None, "input", "InvalidKeepWarmSeconds"
+            options["scaledown_window"] = seconds
         if gpu != "Default":
-            studio = studio.with_options(gpu=gpu)
+            options["gpu"] = gpu
+        if options:
+            studio = studio.with_options(**options)
         generate = studio().generate
         stage = "enqueue"
         pending = generate.spawn(request_id, params)

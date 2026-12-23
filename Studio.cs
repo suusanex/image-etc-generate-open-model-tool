@@ -7,6 +7,7 @@
 #:property WindowsPackageType=None
 #:property PublishAot=false
 #:include ClientCore.cs
+#:include GenerationNotifications.cs
 
 using Microsoft.UI.Reactor;
 using Microsoft.UI.Reactor.Core;
@@ -23,6 +24,12 @@ sealed class Studio : Component
 {
     static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnimaStudio");
     Session run = new(Root);
+    readonly GenerationNotifications notifications = new(Root);
+    string keepWarm;
+    bool notify = true, includePreview = true;
+    string notificationStatus = "";
+    string estimate = "";
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? timer;
     string prompt, negative, width, height, seed, steps, cfg;
     int samplerIndex;
     int gpuIndex;
@@ -41,12 +48,19 @@ sealed class Studio : Component
 
     public Studio()
     {
-        try { target = ModalTarget.FromEnvironment(run.LoadSettings()); }
-        catch (Exception e) { Fail("config", e); }
+        try
+        {
+            var settings = run.LoadSettings() ?? new();
+            target = ModalTarget.FromEnvironment(settings);
+            notify = settings.NotifyOnCompletion;
+            includePreview = settings.IncludePreview;
+        }
+        catch (Exception e) { notify = includePreview = false; Fail("config", e); }
         Parameters p;
         try { p = run.Load(); }
         catch (Exception e) { Fail("settings", e); p = new(); }
         prompt = p.Prompt ?? "";
+        keepWarm = p.KeepWarmSeconds.ToString();
         negative = p.Negative ?? "";
         width = p.Width.ToString();
         height = p.Height.ToString();
@@ -80,9 +94,37 @@ sealed class Studio : Component
         ReportFailure(summary, code);
     }
 
+    void StartEstimate(int seconds, Action refresh)
+    {
+        var clock = Stopwatch.StartNew();
+        var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
+        timer = ticker;
+        ticker.Interval = TimeSpan.FromSeconds(1);
+        estimate = $"GPU keep-warm estimate: {seconds}s remaining";
+        ticker.Tick += (_, _) =>
+        {
+            if (ticker != timer) return;
+            int left = GenerationFeedback.Remaining(seconds, clock.Elapsed);
+            estimate = left > 0 ? $"GPU keep-warm estimate: {left}s remaining" : "Keep-warm estimate elapsed";
+            if (left == 0) ticker.Stop();
+            refresh();
+        };
+        ticker.Start();
+    }
+
     async Task Generate(Action refresh)
     {
         if (busy || saving || samplerIndex < 0 || gpuIndex < 0) return;
+        if (!int.TryParse(keepWarm, out int seconds) || seconds is < 2 or > 3600)
+        {
+            status = "Keep warm must be an integer from 2 to 3600 seconds.";
+            refresh();
+            return;
+        }
+        timer?.Stop();
+        timer = null;
+        estimate = notificationStatus = "";
+        var elapsed = Stopwatch.StartNew();
         requestedGpu = Gpu.Options[gpuIndex].Id;
         using var cancel = new CancellationTokenSource();
         busy = true;
@@ -98,10 +140,12 @@ sealed class Studio : Component
         {
             var p = new Parameters(prompt, negative, int.Parse(width), int.Parse(height),
                 long.Parse(seed), int.Parse(steps), double.Parse(cfg, NumberStyles.Float, CultureInfo.InvariantCulture),
-                Samplers.Names[samplerIndex]).Resolve();
+                Samplers.Names[samplerIndex], seconds).Resolve();
             status = $"Submitting to Modal… Seed: {p.Seed}";
             refresh();
             stage = "generate";
+            try { await notifications.ResetAsync(notify); }
+            catch (Exception e) { notificationStatus = $"Notification setup failed: {e.GetType().Name}"; }
             var bytes = await run.Generate(p, onCall: id =>
             {
                 callId = id;
@@ -111,6 +155,7 @@ sealed class Studio : Component
             }, gpu: requestedGpu, cancel: cancel.Token, target: target);
             cancellation = null;
             stage = "preview";
+            StartEstimate(seconds, refresh);
             using var stream = new MemoryStream(bytes).AsRandomAccessStream();
             var bitmap = new BitmapImage();
             await bitmap.SetSourceAsync(stream);
@@ -134,7 +179,19 @@ sealed class Studio : Component
             ReportFailure(GenerationDiagnostics.Guidance(e.Code), e.Code);
         }
         catch (Exception e) { Fail(stage, e); }
-        finally { cancellation = null; busy = false; refresh(); }
+        finally
+        {
+            cancellation = null;
+            try
+            {
+                if (stage != "input")
+                    notificationStatus += await notifications.ShowAsync(notify, includePreview, cancel.IsCancellationRequested,
+                        png, png is null ? status : $"{requestedGpu} · {elapsed.Elapsed.TotalSeconds:F1}s · Keep warm {seconds}s");
+            }
+            catch (Exception e) { notificationStatus = $"Notification failed: {e.GetType().Name}"; }
+            busy = false;
+            refresh();
+        }
     }
 
     public override Element Render()
@@ -226,12 +283,16 @@ sealed class Studio : Component
                 TextBox(seed, v => seed = v).Header("Seed (-1: random)").Width(220)),
             HStack(10,
                 ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").IsEnabled(!busy),
-                ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(320).IsEnabled(!busy)),
+                ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(320).IsEnabled(!busy),
+                TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(155).IsEnabled(!busy)),
+            HStack(12,
+                CheckBox(notify, v => { notify = v; Refresh(); }, "Notify when in background").IsEnabled(!busy),
+                CheckBox(includePreview, v => { includePreview = v; Refresh(); }, "Include image preview").IsEnabled(notify && !busy)),
             HStack(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy && !saving && samplerIndex >= 0 && gpuIndex >= 0),
                 Button("Cancel", Cancel).IsEnabled(cancellation is { IsCancellationRequested: false }),
                 Button("Open Modal Dashboard", OpenDashboard),
                 Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
-            TextBlock(copyStatus),
+            TextBlock(string.Join("   ", new[] { estimate, notificationStatus, copyStatus }.Where(s => s.Length > 0))).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
             TextBlock(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
             TextBlock(callId is null ? $"Modal app: {target.App}" : $"Modal app: {target.App} | Call ID: {callId}"),
             diagnostics is null ? TextBlock("") : TextBox(diagnostics).Header("Diagnostics")

@@ -26,12 +26,13 @@ static class Samplers
 }
 
 record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
-    int Height = 1024, long Seed = -1, int Steps = 30, double Cfg = 4, string Sampler = Samplers.Default)
+    int Height = 1024, long Seed = -1, int Steps = 30, double Cfg = 4, string Sampler = Samplers.Default,
+    int KeepWarmSeconds = 60)
 {
     public Parameters Resolve()
     {
         static bool Size(int n) => n is >= 64 and <= 2048 && n % 8 == 0;
-        if (string.IsNullOrWhiteSpace(Prompt) || Negative is null ||
+        if (KeepWarmSeconds is < 2 or > 3600 || string.IsNullOrWhiteSpace(Prompt) || Negative is null ||
             !Size(Width) || !Size(Height) || Seed < -1 || Steps is < 1 or > 100 ||
             !double.IsFinite(Cfg) || Cfg is < 0 or > 100)
             throw new ArgumentException();
@@ -43,7 +44,15 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
 
 record Entry(DateTimeOffset Time, Guid Id, string Stage, long Ms, string Result);
 
-record ModalSettings(string? ModalApp = null, string? ModalEnvironment = null, string? ModalWorkspace = null);
+record ModalSettings(string? ModalApp = null, string? ModalEnvironment = null, string? ModalWorkspace = null,
+    bool NotifyOnCompletion = true, bool IncludePreview = true);
+
+static class GenerationFeedback
+{
+    public static int Remaining(int seconds, TimeSpan elapsed) => Math.Max(0, seconds - (int)elapsed.TotalSeconds);
+    public static bool ShouldNotify(bool enabled, bool foreground, bool cancelled) =>
+        enabled && !foreground && !cancelled;
+}
 
 record ModalTarget(string App = "anima-studio", string Environment = "main", string? Workspace = null)
 {
