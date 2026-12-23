@@ -1,8 +1,12 @@
 import json
 import os
+from queue import Queue
 import sys
+from threading import Thread
+import time
 
 import modal
+from modal.types import InputStatus
 from modal.environments import Environment
 from modal.exception import NotFoundError
 
@@ -21,7 +25,44 @@ def diagnose_lookup(app, environment):
     return "StudioLookupNotFound.AppExists"
 
 
-def call(request_id, params, *, studio=None, wait=14 * 60):
+def wait_for_result(pending, wait, control):
+    # 結果待ちの間もキャンセルを受け付ける。標準入力の EOF は停止要求ではない。
+    events = Queue()
+
+    def read_control():
+        if control() == b"C":
+            events.put(("cancel", None))
+
+    def get_result():
+        try:
+            events.put(("result", pending.get(timeout=wait)))
+        except Exception as error:
+            events.put(("error", error))
+
+    Thread(target=read_control, daemon=True).start()
+    Thread(target=get_result, daemon=True).start()
+    kind, value = events.get()
+    if kind == "result":
+        return value
+    if kind == "error":
+        raise value
+    try:
+        pending.cancel()
+    except Exception as error:
+        return None, "cancel", type(error).__name__
+    # 呼び出しグラフは反映が遅れるため、対象 ID の終了を観測した場合だけ確定する。
+    for _ in range(5):
+        try:
+            if any(node.function_call_id == pending.object_id and node.status == InputStatus.TERMINATED
+                   for node in pending.get_call_graph()):
+                return None, "cancel", "Terminated"
+        except Exception:
+            break
+        time.sleep(1)
+    return None, "cancel", "Unconfirmed"
+
+
+def call(request_id, params, *, studio=None, wait=14 * 60, gpu="Default", control=None):
     app = os.getenv("ANIMA_MODAL_APP") or "anima-studio"
     environment = os.getenv("ANIMA_MODAL_ENVIRONMENT") or "main"
     stage = "lookup"
@@ -35,12 +76,16 @@ def call(request_id, params, *, studio=None, wait=14 * 60):
         else:
             studio.hydrate()
         stage = "method"
+        if gpu != "Default":
+            studio = studio.with_options(gpu=gpu)
         generate = studio().generate
         stage = "enqueue"
         pending = generate.spawn(request_id, params)
         print(f"ANIMA_CALL {pending.object_id}", file=sys.stderr, flush=True)
         stage = "remote"
         try:
+            if control is not None:
+                return wait_for_result(pending, wait, control)
             return pending.get(timeout=wait)
         except TimeoutError:
             stage = "cancel"
@@ -53,11 +98,12 @@ def call(request_id, params, *, studio=None, wait=14 * 60):
 if __name__ == "__main__":
     try:
         request_id = sys.argv[1]
-        params = json.load(sys.stdin.buffer)
+        gpu = sys.argv[2]
+        params = json.loads(sys.stdin.buffer.readline())
     except (IndexError, ValueError) as error:
         png, step, reason = None, "input", type(error).__name__
     else:
-        png, step, reason = call(request_id, params)
+        png, step, reason = call(request_id, params, gpu=gpu, control=lambda: os.read(sys.stdin.fileno(), 1))
     if reason:
         sys.stdout.buffer.write(f"{step}:{reason}".encode("ascii"))
         sys.exit(1)

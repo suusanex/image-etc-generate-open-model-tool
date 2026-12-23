@@ -2,7 +2,8 @@ from io import BytesIO
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from threading import Event
 from urllib.error import HTTPError
 
 import bridge
@@ -43,10 +44,34 @@ class Checks(unittest.TestCase):
         pending.get.return_value = (b"png", "read", None)
         self.assertEqual(bridge.call("id", self.p)[0], b"png")
         spawn.assert_called_once_with("id", self.p)
+        lookup.return_value.with_options.assert_not_called()
         pending.get.side_effect = TimeoutError("private-test")
         self.assertEqual(bridge.call("id", self.p, wait=1),
                          (None, "remote", "WaitTimeoutCancelRequested"))
         pending.cancel.assert_called_once_with()
+
+    @patch("bridge.modal.Cls.from_name")
+    def test_gpu_override(self, lookup):
+        spawn = lookup.return_value.with_options.return_value.return_value.generate.spawn
+        spawn.return_value.object_id = "fc-a10"
+        spawn.return_value.get.return_value = (b"png", "read", None)
+        self.assertEqual(bridge.call("id", self.p, gpu="A10", control=lambda: b"")[0], b"png")
+        lookup.return_value.with_options.assert_called_once_with(gpu="A10")
+        spawn.assert_called_once_with("id", self.p)
+
+    @patch("bridge.time.sleep")
+    def test_manual_cancel(self, sleep):
+        for observed, expected in [("fc-own", "Terminated"), ("fc-other", "Unconfirmed")]:
+            pending = Mock(object_id="fc-own")
+            done = Event()
+            pending.get.side_effect = lambda timeout: done.wait(timeout)
+            pending.get_call_graph.return_value = [
+                Mock(function_call_id=observed, status=bridge.InputStatus.TERMINATED)]
+            try:
+                self.assertEqual(bridge.wait_for_result(pending, 5, lambda: b"C"), (None, "cancel", expected))
+                pending.cancel.assert_called_once_with()
+            finally:
+                done.set()
 
     @patch("bridge.modal.App.lookup")
     @patch("bridge.Environment.from_name")

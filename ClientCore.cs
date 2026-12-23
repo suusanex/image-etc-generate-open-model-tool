@@ -3,6 +3,21 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
+record Gpu(string Id, string Label)
+{
+    // Modal の GPU 単体の秒単価を時間換算した目安。デプロイ先の既定値は推測しない。
+    public static readonly Gpu[] Options = [
+        new("Default", "Default (deployment)"),
+        new("L4", "L4 · 24 GB · ~$0.74/h"),
+        new("A10", "A10 · 24 GB · ~$0.99/h"),
+        new("L40S", "L40S · 48 GB · ~$1.99/h"),
+        new("A100-40GB", "A100-40GB · 40 GB · ~$2.19/h"),
+        new("A100-80GB", "A100-80GB · 80 GB · ~$2.69/h"),
+        new("H100", "H100 · 80 GB · ~$4.29/h")
+    ];
+    public static readonly string[] Labels = Options.Select(g => g.Label).ToArray();
+}
+
 static class Samplers
 {
     public const string Default = "euler_ancestral";
@@ -45,6 +60,10 @@ static class GenerationDiagnostics
 {
     public static string Guidance(string code) => code switch
     {
+        "cancel:Terminated" => "Modal reported the call terminated. You can change GPU and retry.",
+        "cancel:Unconfirmed" => "Cancellation requested, not confirmed. Check Modal before retrying.",
+        _ when code.StartsWith("cancel:", StringComparison.Ordinal) =>
+            "Cancellation failed. Check Modal before retrying.",
         "lookup:EnvironmentNotFound" => "Modal environment not found for the active credentials. Check the environment and signed-in workspace. No generation was submitted.",
         "lookup:AppNotFound" => "Modal app not found in the target environment for the active credentials. Check the deployed app name and signed-in workspace. No generation was submitted.",
         "lookup:StudioLookupNotFound.AppExists" => "The Modal app exists, but the Studio class or its backing function could not be found. Check the deployment. No generation was submitted.",
@@ -56,13 +75,14 @@ static class GenerationDiagnostics
     };
 
     public static string Format(string summary, string code, Guid requestId, DateTimeOffset time,
-        string app, string environment, string? dashboardWorkspace, string? callId) =>
+        string app, string environment, string? dashboardWorkspace, string? callId, string gpu) =>
         string.Join(Environment.NewLine,
             summary,
             $"Error: {code}",
             $"Time (UTC): {time.UtcDateTime:O}",
             $"Request ID: {requestId:N}",
             $"Modal app: {app}",
+            $"Requested GPU: {gpu}",
             $"Modal environment: {environment}",
             $"Dashboard workspace: {dashboardWorkspace ?? "(not configured)"}",
             "Modal target: Studio.generate",
@@ -100,13 +120,28 @@ class Session(string root)
             : new();
     }
 
-    public async Task<byte[]> Generate(Parameters input, string script = "bridge.py", Action<string>? onCall = null)
+    string GpuPath => Path.Combine(root, "gpu.txt");
+    public int LoadGpu()
+    {
+        if (!File.Exists(GpuPath)) return 0;
+        string id = File.ReadAllText(GpuPath).Trim();
+        return Array.FindIndex(Gpu.Options, g => g.Id == id);
+    }
+
+    public void SaveGpu(int index)
+    {
+        Directory.CreateDirectory(root);
+        File.WriteAllText(GpuPath, Gpu.Options[index].Id);
+    }
+
+    public async Task<byte[]> Generate(Parameters input, string script = "bridge.py", Action<string>? onCall = null,
+        string gpu = "Default", CancellationToken cancel = default)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(input.Resolve(), Wire.Default.Parameters);
-        Log("bridge", "Start");
+        Log("bridge", $"Start:{gpu}");
         using var child = Process.Start(new ProcessStartInfo(@".venv\Scripts\python.exe")
         {
-            ArgumentList = { script, Id.ToString("N") },
+            ArgumentList = { script, Id.ToString("N"), gpu },
             CreateNoWindow = true, UseShellExecute = false, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true
         })!;
@@ -120,8 +155,17 @@ class Session(string root)
         using var buffer = new MemoryStream();
         var output = child.StandardOutput.BaseStream.CopyToAsync(buffer);
         var errors = ReadBridgeDiagnostics(child.StandardError, onCall);
-        await using (var stream = child.StandardInput.BaseStream)
-            await stream.WriteAsync(payload);
+        // 最初の行は JSON。受付後のキャンセルだけを同じパイプで通知する。
+        var stream = child.StandardInput.BaseStream;
+        await stream.WriteAsync(payload);
+        await stream.WriteAsync("\n"u8.ToArray());
+        await stream.FlushAsync();
+        using var signal = cancel.Register(() =>
+        {
+            try { stream.WriteByte((byte)'C'); stream.Flush(); }
+            catch (IOException) { } // 結果が先に届いた場合は子プロセスの終了結果を優先する。
+            catch (ObjectDisposedException) { }
+        });
         await Task.WhenAll(child.WaitForExitAsync(), output, errors);
         if (timeout.IsCancellationRequested)
         {

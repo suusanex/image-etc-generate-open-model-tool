@@ -25,6 +25,9 @@ sealed class Studio : Component
     Session run = new(Root);
     string prompt, negative, width, height, seed, steps, cfg;
     int samplerIndex;
+    int gpuIndex;
+    string requestedGpu = "Default";
+    CancellationTokenSource? cancellation;
     string status = "Ready";
     string? callId;
     string? diagnostics;
@@ -55,13 +58,19 @@ sealed class Studio : Component
         cfg = p.Cfg.ToString(CultureInfo.InvariantCulture);
         samplerIndex = Array.IndexOf(Samplers.Names, p.Sampler);
         if (samplerIndex < 0) status = "Unsupported sampler in generation.json. Select a sampler.";
+        try
+        {
+            gpuIndex = run.LoadGpu();
+            if (gpuIndex < 0) status = "Unknown saved GPU. Select a GPU.";
+        }
+        catch (Exception e) { gpuIndex = -1; Fail("gpu", e); }
     }
 
     void ReportFailure(string summary, string code)
     {
         status = summary;
         diagnostics = GenerationDiagnostics.Format(summary, code, run.Id, DateTimeOffset.UtcNow,
-            ModalApp, ModalEnvironment, DashboardWorkspace, callId);
+            ModalApp, ModalEnvironment, DashboardWorkspace, callId, requestedGpu);
         copyStatus = "";
     }
 
@@ -76,7 +85,9 @@ sealed class Studio : Component
 
     async Task Generate(Action refresh)
     {
-        if (busy || saving || samplerIndex < 0) return;
+        if (busy || saving || samplerIndex < 0 || gpuIndex < 0) return;
+        requestedGpu = Gpu.Options[gpuIndex].Id;
+        using var cancel = new CancellationTokenSource();
         busy = true;
         callId = null;
         diagnostics = null;
@@ -97,9 +108,11 @@ sealed class Studio : Component
             var bytes = await run.Generate(p, onCall: id =>
             {
                 callId = id;
-                status = $"Accepted by Modal; waiting for result. Seed: {p.Seed}";
+                cancellation = cancel;
+                status = $"Accepted by Modal; waiting for result. GPU request: {requestedGpu} | Seed: {p.Seed}";
                 refresh();
-            });
+            }, gpu: requestedGpu, cancel: cancel.Token);
+            cancellation = null;
             stage = "preview";
             using var stream = new MemoryStream(bytes).AsRandomAccessStream();
             var bitmap = new BitmapImage();
@@ -108,7 +121,7 @@ sealed class Studio : Component
                 throw new InvalidDataException("The PNG could not be decoded.");
             preview = bitmap;
             png = bytes;
-            status = $"Seed: {p.Seed} | Sampler: {p.Sampler}";
+            status = $"Seed: {p.Seed} | Sampler: {p.Sampler} | GPU request: {requestedGpu}";
             run.Log(stage, "Ready");
         }
         catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested")
@@ -124,13 +137,32 @@ sealed class Studio : Component
             ReportFailure(GenerationDiagnostics.Guidance(e.Code), e.Code);
         }
         catch (Exception e) { Fail(stage, e); }
-        finally { busy = false; refresh(); }
+        finally { cancellation = null; busy = false; refresh(); }
     }
 
     public override Element Render()
     {
         var (_, update) = UseReducer(0, threadSafe: true);
         void Refresh() => update(n => n + 1);
+        void SelectGpu(int index)
+        {
+            if (busy || index < 0 || index >= Gpu.Options.Length || index == gpuIndex) return;
+            try
+            {
+                run.SaveGpu(index);
+                if (gpuIndex < 0) status = "Ready";
+                gpuIndex = index;
+            }
+            catch (Exception e) { Fail("gpu", e); }
+            Refresh();
+        }
+        void Cancel()
+        {
+            if (cancellation is not { IsCancellationRequested: false } source) return;
+            status = "Requesting cancellation…";
+            source.Cancel();
+            Refresh();
+        }
         void SelectSampler(int index)
         {
             if (index < 0 || index >= Samplers.Names.Length || index == samplerIndex) return;
@@ -195,8 +227,11 @@ sealed class Studio : Component
                 TextBox(steps, v => steps = v).Header("Steps").Width(95),
                 TextBox(cfg, v => cfg = v).Header("CFG").Width(95),
                 TextBox(seed, v => seed = v).Header("Seed (-1: random)").Width(220)),
-            ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").IsEnabled(!busy),
-            HStack(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy && !saving && samplerIndex >= 0),
+            HStack(10,
+                ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").IsEnabled(!busy),
+                ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(320).IsEnabled(!busy)),
+            HStack(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy && !saving && samplerIndex >= 0 && gpuIndex >= 0),
+                Button("Cancel", Cancel).IsEnabled(cancellation is { IsCancellationRequested: false }),
                 Button("Open Modal Dashboard", OpenDashboard),
                 Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
             TextBlock(copyStatus),

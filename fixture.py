@@ -2,7 +2,7 @@ import base64
 import json
 import sys
 
-p = json.load(sys.stdin.buffer)
+p = json.loads(sys.stdin.buffer.readline())
 assert p["prompt"] == "synthetic-検査" and p["negative"] == "exclude-test"
 assert p["sampler"] == "er_sde"
 assert p["seed"] >= 0 and len(sys.argv[1]) == 32
@@ -10,7 +10,11 @@ print(p, file=sys.stderr)
 if p["seed"] == 44:
     sys.stdout.write("lookup:AppNotFound")
     sys.exit(1)
-print("ANIMA_CALL fc-fixture0123", file=sys.stderr)
+print("ANIMA_CALL fc-fixture0123", file=sys.stderr, flush=True)
+if p["seed"] == 45:
+    assert sys.argv[2] == "A10" and sys.stdin.buffer.read(1) == b"C"
+    sys.stdout.write("cancel:Terminated")
+    sys.exit(1)
 if p["seed"] == 42:
     sys.stdout.write("execute:node7.OutOfMemoryError")
     sys.exit(1)

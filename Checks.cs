@@ -7,6 +7,10 @@ string root = Directory.CreateTempSubdirectory().FullName;
 try
 {
     var run = new Session(root);
+    if (run.LoadGpu() != 0) throw new Exception("Deployment default");
+    int a10 = Array.FindIndex(Gpu.Options, g => g.Id == "A10");
+    run.SaveGpu(a10);
+    if (new Session(root).LoadGpu() != a10) throw new Exception("GPU persistence");
     var p = run.Load();
     if (p.Width != 1024 || p.Seed != -1 || p.Sampler != "euler_ancestral") throw new Exception("Defaults");
     File.Copy("generation.example.json", Path.Combine(root, "generation.json"));
@@ -50,13 +54,21 @@ try
     {
         string summary = GenerationDiagnostics.Guidance(e.Code);
         string report = GenerationDiagnostics.Format(summary, e.Code, run.Id, DateTimeOffset.UnixEpoch,
-            "test-app", "main", "sample", call);
+            "test-app", "main", "sample", call, "A10");
         if (call is not null || !summary.Contains("No generation was submitted.") ||
             !report.Contains("lookup:AppNotFound") || !report.Contains("Modal app: test-app") ||
             !report.Contains("Modal environment: main") || !report.Contains(run.Id.ToString("N")) ||
-            !report.Contains("Modal Call ID: (not recorded)") || report.Contains(p.Prompt))
+            !report.Contains("Requested GPU: A10") || !report.Contains("Modal Call ID: (not recorded)") || report.Contains(p.Prompt))
             throw new Exception("Copyable lookup diagnostics");
     }
+    using var cancel = new CancellationTokenSource();
+    try
+    {
+        await run.Generate(p with { Seed = 45 }, "fixture.py", _ => cancel.Cancel(), "A10", cancel.Token)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        throw new Exception("Expected cancellation");
+    }
+    catch (BridgeFailure e) when (e.Code == "cancel:Terminated") { }
     var log = File.ReadAllText(run.LogPath);
     if (log.Contains("synthetic") || log.Contains("exclude-test") ||
         !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123"))
