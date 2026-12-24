@@ -92,8 +92,13 @@ sealed class GenerationNotifications(string root)
         bool succeeded, string? latestPngPath, string detail)
     {
         var window = ReactorApp.PrimaryWindow;
-        if (closed || manager is null || window is null ||
+        if (closed || window is null ||
             !GenerationFeedback.ShouldNotify(enabled, IsAnyAppWindowActive(), cancelled)) return "";
+        if (manager is null)
+        {
+            await ResetAsync(true);
+            if (manager is null) return "";
+        }
         var builder = new AppNotificationBuilder()
             .AddText(succeeded ? "Image generation completed" : "Image generation failed")
             .AddText(detail);
@@ -117,8 +122,13 @@ sealed class GenerationNotifications(string root)
     public async Task<string> ShowAsync(bool enabled, bool includePreview, bool cancelled, byte[]? png, string detail)
     {
         var window = ReactorApp.PrimaryWindow;
-        if (closed || manager is null || window is null ||
+        if (closed || window is null ||
             !GenerationFeedback.ShouldNotify(enabled, IsAnyAppWindowActive(), cancelled)) return "";
+        if (manager is null)
+        {
+            await ResetAsync(true);
+            if (manager is null) return "";
+        }
         var builder = new AppNotificationBuilder()
             .AddText(png is null ? "Image generation failed" : "Image generation completed")
             .AddText(detail);

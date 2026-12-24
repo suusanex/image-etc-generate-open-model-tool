@@ -20,6 +20,7 @@ def run_worker():
     lock = Lock()
     active_id = None
     active_cancel = None
+    queued_ids = set()
     early_cancels = {}
     call_count = 0
 
@@ -33,6 +34,10 @@ def run_worker():
                 msg = json.loads(line)
                 cmd = msg.get("cmd")
                 if cmd == "generate":
+                    gen_rid = msg.get("requestId")
+                    if isinstance(gen_rid, str) and gen_rid:
+                        with lock:
+                            queued_ids.add(gen_rid)
                     requests.put(msg)
                 elif cmd == "cancel":
                     rid = msg.get("requestId")
@@ -40,7 +45,7 @@ def run_worker():
                     with lock:
                         if rid == active_id and active_cancel is not None:
                             active_cancel.put(term)
-                        elif rid:
+                        elif rid in queued_ids:
                             early_cancels[rid] = term
         finally:
             requests.put(None)
@@ -61,6 +66,7 @@ def run_worker():
 
         cancel_q = Queue()
         with lock:
+            queued_ids.discard(rid)
             active_id = rid
             active_cancel = cancel_q
             pre = early_cancels.pop(rid, None)
@@ -100,7 +106,7 @@ def run_worker():
             with lock:
                 active_id = None
                 active_cancel = None
-                early_cancels.clear()
+                early_cancels.pop(rid, None)
 
 
 if len(sys.argv) >= 2 and sys.argv[1] == "--worker":

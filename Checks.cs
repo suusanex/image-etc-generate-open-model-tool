@@ -219,6 +219,21 @@ try
             throw new Exception($"Worker failed to reuse after errors/cancels: {wCall3}");
     }
 
+    // Verify graceful close-style cancel waits for cancel:Terminated before DisposeAsync tears down the worker
+    await using (var closeWorker = new BridgeWorker(run, "fixture.py", loadedTarget))
+    {
+        using var closeCts = new CancellationTokenSource();
+        var closeTask = closeWorker.GenerateAsync(Guid.NewGuid(), p with { Seed = 45 }, _ => closeCts.Cancel(), "A10",
+            () => false, closeCts.Token);
+        try
+        {
+            await closeTask.WaitAsync(TimeSpan.FromSeconds(10));
+            throw new Exception("Expected graceful close cancellation");
+        }
+        catch (BridgeFailure e) when (e.Code == "cancel:Terminated") { }
+        await closeWorker.DisposeAsync();
+    }
+
     var log = File.ReadAllText(run.LogPath);
     if (log.Contains("synthetic") || log.Contains("exclude-test") ||
         !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123") ||
