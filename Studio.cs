@@ -204,6 +204,9 @@ sealed class Studio : Component
     bool cancelRequested;
     bool terminateOnCancel;
     bool appClosing;
+    bool closeCleanupStarted;
+    bool closeCleanupCompleted;
+    Task? activeRunTask;
     string stopReason = "";
     int nextImageNumber = 1;
     int runGeneratedCount;
@@ -435,7 +438,7 @@ sealed class Studio : Component
             refresh();
             return;
         }
-        _ = RunContinuousLoopAsync(initialDraft, limitSeconds, refresh);
+        activeRunTask = RunContinuousLoopAsync(initialDraft, limitSeconds, refresh);
     }
 
     async Task RunContinuousLoopAsync(Parameters initialDraft, int limitSeconds, Action refresh)
@@ -635,9 +638,29 @@ sealed class Studio : Component
         win.Activate();
     }
 
+    async Task CompleteCloseAsync(ReactorWindow primary)
+    {
+        try
+        {
+            try { currentCallCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            if (activeRunTask is { } runTask)
+                await Task.WhenAny(runTask, Task.Delay(TimeSpan.FromSeconds(6)));
+            await worker.DisposeAsync();
+        }
+        catch (Exception) { }
+        finally
+        {
+            imageStore?.Dispose();
+            closeCleanupCompleted = true;
+            primary.Close();
+        }
+    }
+
     void CleanupOnClose()
     {
-        if (appClosing) return;
+        if (closeCleanupCompleted) return;
+        closeCleanupCompleted = true;
         appClosing = true;
         keepWarmTimer?.Stop();
         keepWarmTimer = null;
@@ -646,6 +669,21 @@ sealed class Studio : Component
         catch (ObjectDisposedException) { }
         worker.Dispose();
         imageStore?.Dispose();
+    }
+
+    async Task SetNotifyAsync(bool value, Action refresh)
+    {
+        notify = value;
+        refresh();
+        if (value)
+        {
+            try { await notifications.ResetAsync(true); }
+            catch (Exception e)
+            {
+                notificationStatus = $"Notification setup failed: {e.GetType().Name}";
+                refresh();
+            }
+        }
     }
 
     public override Element Render()
@@ -657,9 +695,35 @@ sealed class Studio : Component
         UseEffect(() =>
         {
             if (ReactorApp.PrimaryWindow is not { } primary) return () => { };
+            void OnClosing(object? sender, WindowClosingEventArgs args)
+            {
+                if (closeCleanupCompleted) return;
+                if (!running && activeRunTask is not { IsCompleted: false })
+                {
+                    CleanupOnClose();
+                    return;
+                }
+                args.Cancel = true;
+                if (closeCleanupStarted) return;
+                closeCleanupStarted = true;
+                appClosing = true;
+                stopAfterCurrent = true;
+                cancelRequested = true;
+                keepWarmTimer?.Stop();
+                keepWarmTimer = null;
+                StopCountdownTimer();
+                status = "Closing: requesting remote cancellation…";
+                Refresh();
+                _ = CompleteCloseAsync(primary);
+            }
             void OnClosed(object? sender, EventArgs args) => CleanupOnClose();
+            primary.Closing += OnClosing;
             primary.Closed += OnClosed;
-            return () => primary.Closed -= OnClosed;
+            return () =>
+            {
+                primary.Closing -= OnClosing;
+                primary.Closed -= OnClosed;
+            };
         }, ReactorApp.PrimaryWindow);
 
         // IME 変換中に毎文字再描画しないよう、未適用フラグが反転したときだけ更新する。
@@ -770,7 +834,7 @@ sealed class Studio : Component
                 ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(280).IsEnabled(!running),
                 TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(150).IsEnabled(!running)),
             StudioUi.WrappingRow(12,
-                CheckBox(notify, v => { notify = v; Refresh(); }, "Notify when in background"),
+                CheckBox(notify, v => { _ = SetNotifyAsync(v, Refresh); }, "Notify when in background"),
                 CheckBox(includePreview, v => { includePreview = v; Refresh(); }, "Include image preview").IsEnabled(notify)),
             Card(VStack(8,
                 StudioUi.WrappingRow(10,

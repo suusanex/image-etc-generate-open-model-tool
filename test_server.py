@@ -157,7 +157,7 @@ with patch('modal.Cls.from_name') as lookup:
 
     def test_bridge_worker_reuse_cancel_and_stale_cancel(self):
         code = """
-import runpy, sys, threading
+import runpy, sys, threading, time
 from unittest.mock import Mock, patch
 from modal.types import InputStatus
 count = 0
@@ -165,6 +165,8 @@ with patch('modal.Cls.from_name') as lookup:
     base = lookup.return_value
     def spawn(rid, params):
         global count
+        if rid == 'r_queued':
+            raise AssertionError('queued cancelled request must not be spawned')
         count += 1
         pending = Mock(object_id=f'fc-w{count}')
         ev = threading.Event()
@@ -181,6 +183,11 @@ with patch('modal.Cls.from_name') as lookup:
             pending.cancel.side_effect = do_cancel_keep
             pending.get.side_effect = lambda timeout: ev.wait(timeout)
             pending.get_call_graph.return_value = [Mock(function_call_id=pending.object_id, status=InputStatus.TERMINATED)]
+        elif rid == 'r_slow':
+            def slow_result(timeout):
+                time.sleep(0.2)
+                return b'PNGslow', 'read', None
+            pending.get.side_effect = slow_result
         else:
             pending.get.return_value = (b'PNG' + rid.encode('ascii'), 'read', None)
         return pending
@@ -226,6 +233,15 @@ with patch('modal.Cls.from_name') as lookup:
                 self.assertEqual(read_event(), {"event": "call", "requestId": "r4", "callId": "fc-w4"})
                 self.assertEqual(read_event(), {"event": "result", "requestId": "r4", "size": 5})
                 self.assertEqual(proc.stdout.read(5), b"PNGr4")
+
+                # r_slow + queued r_queued cancelled while r_slow is active: cancellation must survive r_slow's finally
+                send({"cmd": "generate", "requestId": "r_slow", "gpu": "L40S", "params": params})
+                self.assertEqual(read_event(), {"event": "call", "requestId": "r_slow", "callId": "fc-w5"})
+                send({"cmd": "generate", "requestId": "r_queued", "gpu": "L40S", "params": params})
+                send({"cmd": "cancel", "requestId": "r_queued", "terminateContainers": False})
+                self.assertEqual(read_event(), {"event": "result", "requestId": "r_slow", "size": 7})
+                self.assertEqual(proc.stdout.read(7), b"PNGslow")
+                self.assertEqual(read_event(), {"event": "error", "requestId": "r_queued", "code": "cancel:Terminated"})
 
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=10), 0)

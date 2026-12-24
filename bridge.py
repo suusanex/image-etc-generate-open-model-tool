@@ -167,6 +167,7 @@ def run_worker(instream, outstream, *, cache=None, wait=14 * 60):
     lock = Lock()
     active_id = None
     active_cancel = None
+    queued_ids = set()
     early_cancels = {}
 
     def read_commands():
@@ -184,6 +185,10 @@ def run_worker(instream, outstream, *, cache=None, wait=14 * 60):
                     continue
                 cmd = msg.get("cmd")
                 if cmd == "generate":
+                    gen_rid = msg.get("requestId")
+                    if isinstance(gen_rid, str) and gen_rid:
+                        with lock:
+                            queued_ids.add(gen_rid)
                     requests.put(msg)
                 elif cmd == "cancel":
                     rid = msg.get("requestId")
@@ -193,7 +198,7 @@ def run_worker(instream, outstream, *, cache=None, wait=14 * 60):
                     with lock:
                         if rid == active_id and active_cancel is not None:
                             active_cancel.put(token)
-                        else:
+                        elif rid in queued_ids:
                             early_cancels[rid] = token
         finally:
             requests.put(None)
@@ -209,6 +214,10 @@ def run_worker(instream, outstream, *, cache=None, wait=14 * 60):
         gpu = req.get("gpu", "Default")
         params = req.get("params")
         if not isinstance(rid, str) or not rid or not isinstance(params, dict):
+            if isinstance(rid, str):
+                with lock:
+                    queued_ids.discard(rid)
+                    early_cancels.pop(rid, None)
             _write_event(outstream, {"event": "error", "requestId": rid if isinstance(rid, str) else "",
                                      "code": "input:InvalidRequest"})
             continue
@@ -216,6 +225,7 @@ def run_worker(instream, outstream, *, cache=None, wait=14 * 60):
         cancel_q = Queue()
         pre_cancelled = False
         with lock:
+            queued_ids.discard(rid)
             active_id = rid
             active_cancel = cancel_q
             if rid in early_cancels:
@@ -242,7 +252,7 @@ def run_worker(instream, outstream, *, cache=None, wait=14 * 60):
             with lock:
                 active_id = None
                 active_cancel = None
-                early_cancels.clear()
+                early_cancels.pop(rid, None)
                 cancel_q.put(b"")
 
 
