@@ -3,7 +3,7 @@
 
 ## Anima Studio（Windows・画像のみ）
 
-Microsoft.UI.Reactor の専用画面から Anima Aesthetic 1.1 で1枚ずつ生成する。
+Microsoft.UI.Reactor の専用画面から Anima Aesthetic 1.1 で連続生成し、サムネイル一覧と別ウィンドウプレビューで確認・保存する。
 公開 Web エンドポイントは設けず、同じワークスペースの [Modal SDK](https://modal.com/docs/reference/modal.Cls)
 から認証付きで呼び出す。ComfyUI はコンテナ内のループバックだけで動かす。
 Google 連携や VM 操作は不要。動画・他社 GPU は対象外。
@@ -51,34 +51,52 @@ Seed は -1 で毎回ランダム、固定するなら表示された非負整�
 既存の Modal App で選択を反映させるには、更新後の `server.py` を再デプロイする（モデルの再準備は不要）。
 
 **GPU** は Default（デプロイ時の設定）、L4、A10、L40S、A100-40GB、A100-80GB、H100 から選ぶ。
-選択は `%LOCALAPPDATA%\AnimaStudio\gpu.txt` に保存し、次の Generate でのみ適用する。
+選択は `%LOCALAPPDATA%\AnimaStudio\gpu.txt` に保存し、次の **Start** で適用する（実行中のコンテナ構成変更による二重起動を防ぐため、連続生成中はロック）。
 Default 以外は [Cls.with_options](https://modal.com/docs/reference/modal.Cls#with_options) で指定するため、GPU 変更だけなら再デプロイ不要。
 容量は VRAM、金額は [Modal 料金表](https://modal.com/pricing) の GPU 単体の概算米ドル時給（2026-12-23 確認、固定表示）。CPU・メモリ等は別料金。
 表示・診断の GPU は要求値であり実際の割り当て結果ではない。
 
-**Keep warm [sec]** は生成後の待機時間の目安を整数秒（2〜3600）で指定する。
-`generation.json` の `"keepWarmSeconds": 60` が初期値（省略時も60秒）。
-次回生成時に GPU と一緒に `scaledown_window` へ反映し、再デプロイは不要。
-生成結果を受信してからの推定残り秒数を表示し、次の生成開始でリセットする。
+**Keep warm [sec]** は連続生成終了後の待機時間の目安を整数秒（2〜3600）で指定する。
+`generation.json` の `"keepWarmSeconds": 15` が初期値（省略時も15秒。サーバー既定 `scaledown_window=15` と一致）。
+連続生成開始時に GPU と一緒に `scaledown_window` へ反映し、再デプロイは不要（連続生成中はロック）。
+連続生成終了後の推定残り秒数を表示し、次の **Start** でリセットする。
 通信時間や Modal の縮退判断により実際の解放時刻とはずれる。待機中も GPU 等の料金が発生し、
 設定を変えると別構成になり前のコンテナが残る場合がある。
 
-**Notify when in background** は背面・最小化中の生成成功と失敗を Windows 通知で知らせる。
-手動キャンセル時は通知しない。クリックで起動中のウィンドウを復元・アクティブ化する。
-**Include image preview** がオンなら成功通知に縮小画像を付ける。プロンプトは含めない。
-縮小画像は `%LOCALAPPDATA%\AnimaStudio\notification-*.png` に一時保存し、次の生成時と通常終了時に
+**Notify when in background** は全ウィンドウ（メインおよびプレビュー）が背面・最小化中のときに、
+連続生成の終了（1枚以上生成済み）または失敗停止を1回だけ Windows 通知で知らせる（毎枚の通知は抑止）。
+手動キャンセル時は通知しない。クリックで起動中のメインウィンドウを復元・アクティブ化する。
+**Include image preview** がオンなら完了通知に最新画像の縮小プレビューを付ける。プロンプトは含めない。
+縮小画像は `%LOCALAPPDATA%\AnimaStudio\notification-*.png` に一時保存し、次の開始時と通常終了時に
 通知とともに削除を試みる。異常終了時には残る場合がある。画面共有中などはプレビューをオフにする。
 両項目は `settings.json` の `notifyOnCompletion` と `includePreview` で初期値を指定できる（既定は両方 true）。
 待機秒数と通知の画面での変更は設定ファイルに書き戻さない。
 管理者権限での起動や Windows の通知設定により通知が表示されない場合がある。
 
-Call ID が表示されたら **Cancel** でその呼び出しの停止を要求できる。
-停止確認後、例として L4 から A10 に変え、入力を維持したまま再生成できる（Seed が -1 なら再抽選）。
-停止未確認や失敗の場合は、再送前に必ず Dashboard で対象の終了を確認する。自動再送はしない。
+### 連続生成・適用・上限時間タイマー・停止
 
-**Generate** で生成すると、取得した画像が自動でプレビューに表示される。
-**Save PNG As…** を押し、Windows の保存ダイアログで保存先とファイル名を選ぶ。
-ダイアログをキャンセルしてもプレビューは残り、次の生成を始めるかアプリを閉じるまでは再度保存できる。
+- **Start**: ドラフト設定・GPU・Keep warm・上限時間を検証し、1枚完了ごとに自動で次を投入する連続生成を開始する（Seed が `-1` の場合は毎枚再抽選）。
+  連続生成中は常駐ワーカー（`bridge.py --worker`）で `Cls.from_name` / `hydrate()` / `with_options()` をキャッシュ再利用し、サーバー側の ComfyUI ポーリング間隔も短縮して（起動待機 0.2秒・履歴待機 0.1秒）生成間の待機ロスを抑える。
+  エラー発生時は自動再送せずその場で連続投入を停止する（生成済み画像一覧と開いているプレビューは保持）。
+- **ドラフト編集と Apply to Next**: 連続生成中もプロンプト・Negative prompt・Width/Height・Steps・CFG・Seed・Sampler は編集できる。
+  編集途中の内容は送信されず、**Apply to Next** を押して検証が通った時点から次の画像生成開始に反映される（実行中の1枚は中断しない）。
+  適用失敗時はエラーを表示し、直前の有効設定と連続生成を維持する。ボタン下に未適用編集の有無と次回使用設定の要約を表示する。
+- **上限時間タイマー（Time limit [min or MM:SS]）**: 整数分（1〜120、既定 `5` = `05:00`）または `MM:SS`（`00:10`〜`120:00`）を1つの入力欄で指定する。上限枚数や概算コスト表示は設けない。
+  - **Reset Timer**: カウントダウン途中（実行中かつ残り時間 > 0 かつ停止確定前）のみ有効で、生成を止めずに入力値から最大時間へ戻す。
+  - 残り時間が `00:00` に到達すると停止が確定し、**Reset Timer** は無効化される。実行中の1枚を完了・追加してから次を投入せず自動停止する。
+- **2段階停止**:
+  - **Stop after current**: タイマー `00:00` 到達と同様に、実行中の1枚が完了してから次を投入せず停止する。
+  - **Cancel now**: 連続ループを止め、進行中の Modal 呼び出しへ帯域外のキャンセルを送る。
+  - **Terminate container on cancel**: オフ（既定）なら `pending.cancel()`（`terminate_containers=False`）でコンテナを Keep warm 維持したまま入力のみ停止し、オンなら `pending.cancel(terminate_containers=True)` でコンテナ終了も要求する。
+  停止未確認や失敗の場合は、再送前に必ず Dashboard で対象の終了を確認する。自動再送はしない。
+
+### サムネイル一覧・別ウィンドウプレビュー・保存
+
+- 生成画像は `%LOCALAPPDATA%\AnimaStudio\sessions\<session-id>\<連番>-<requestId>.png`（リポジトリ外）に一時保存し、メイン画面右ペイン（幅880px未満では下段）の一覧には縮小サムネイル（`DecodePixelWidth=240`）のみ保持する。
+- 一覧のサムネイルまたは **Open Preview** をクリックすると、画像ごとにモードレスの別ウィンドウが開く（同じ画像を再選択すると既存ウィンドウを復元・前面化）。複数画像を並べて見比べられる。
+- フル解像度画像は開いているプレビューウィンドウ分だけ一時ファイルから読み込み、ウィンドウを閉じると解放する。
+- **Save PNG As…** は各プレビューウィンドウ内に配置し、メイン画面の連続生成中でも実行できる（保存ダイアログの親は各プレビューウィンドウ自身）。
+- セッション一時フォルダーは `.lock` ファイルで保護し、メインウィンドウ通常終了時に削除する。異常終了で残ったロック解除済みフォルダーは次回起動時に掃除する。
 
 **Open Modal Dashboard** は生成中も利用できる。Modal が受理すると画面に Call ID が表示される。
 エラー時は **Copy Diagnostics** でエラーコード・対象環境と App・要求 ID・取得できた Call ID をコピーできる。

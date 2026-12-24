@@ -81,6 +81,23 @@ class Checks(unittest.TestCase):
             self.assertEqual(bridge.call("id", self.p)[1], "input")
         self.assertEqual(spawn.call_count, 3)
 
+    @patch("bridge.modal.Cls.from_name")
+    def test_studio_cache_reuses_hydration_and_does_not_cache_errors(self, lookup):
+        cache = bridge.StudioCache()
+        base = lookup.return_value
+        base.hydrate.side_effect = [bridge.NotFoundError("missing"), None]
+        with patch("bridge.diagnose_lookup", return_value="AppNotFound"):
+            self.assertEqual(bridge.call("r0", self.p, gpu="L40S", cache=cache), (None, "lookup", "AppNotFound"))
+        configured = base.with_options.return_value
+        spawn = configured.return_value.generate.spawn
+        spawn.return_value.object_id = "fc-cached"
+        spawn.return_value.get.return_value = (b"png", "read", None)
+        self.assertEqual(bridge.call("r1", self.p, gpu="L40S", cache=cache)[0], b"png")
+        self.assertEqual(bridge.call("r2", self.p, gpu="L40S", cache=cache)[0], b"png")
+        self.assertEqual(base.hydrate.call_count, 2)
+        base.with_options.assert_called_once_with(scaledown_window=15, gpu="L40S")
+        self.assertEqual(spawn.call_count, 2)
+
     @patch("bridge.time.sleep")
     def test_manual_cancel(self, sleep):
         for observed, expected in [("fc-own", "Terminated"), ("fc-other", "Unconfirmed")]:
@@ -94,6 +111,17 @@ class Checks(unittest.TestCase):
                 pending.cancel.assert_called_once_with()
             finally:
                 done.set()
+
+        pending_term = Mock(object_id="fc-term")
+        done_term = Event()
+        pending_term.get.side_effect = lambda timeout: done_term.wait(timeout)
+        pending_term.get_call_graph.return_value = [
+            Mock(function_call_id="fc-term", status=bridge.InputStatus.TERMINATED)]
+        try:
+            self.assertEqual(bridge.wait_for_result(pending_term, 5, lambda: b"T"), (None, "cancel", "Terminated"))
+            pending_term.cancel.assert_called_once_with(terminate_containers=True)
+        finally:
+            done_term.set()
 
     def test_bridge_pipe(self):
         # 実際の入口と標準入出力を使い、Modal 呼び出しだけを置き換える。
@@ -127,6 +155,84 @@ with patch('modal.Cls.from_name') as lookup:
                     if proc.poll() is None:
                         proc.kill()
 
+    def test_bridge_worker_reuse_cancel_and_stale_cancel(self):
+        code = """
+import runpy, sys, threading
+from unittest.mock import Mock, patch
+from modal.types import InputStatus
+count = 0
+with patch('modal.Cls.from_name') as lookup:
+    base = lookup.return_value
+    def spawn(rid, params):
+        global count
+        count += 1
+        pending = Mock(object_id=f'fc-w{count}')
+        ev = threading.Event()
+        if rid == 'r2':
+            def do_cancel(**kwargs):
+                pending.terminated_flag = kwargs.get('terminate_containers', False)
+                ev.set()
+            pending.cancel.side_effect = do_cancel
+            pending.get.side_effect = lambda timeout: ev.wait(timeout)
+            pending.get_call_graph.return_value = [Mock(function_call_id=pending.object_id, status=InputStatus.TERMINATED)]
+        elif rid == 'r3':
+            def do_cancel_keep():
+                ev.set()
+            pending.cancel.side_effect = do_cancel_keep
+            pending.get.side_effect = lambda timeout: ev.wait(timeout)
+            pending.get_call_graph.return_value = [Mock(function_call_id=pending.object_id, status=InputStatus.TERMINATED)]
+        else:
+            pending.get.return_value = (b'PNG' + rid.encode('ascii'), 'read', None)
+        return pending
+    base.with_options.return_value.return_value.generate.spawn.side_effect = spawn
+    sys.argv = ['bridge.py', '--worker']
+    runpy.run_path('bridge.py', run_name='__main__')
+"""
+        with subprocess.Popen([sys.executable, "-c", code],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                def send(obj):
+                    proc.stdin.write((json.dumps(obj) + "\n").encode("ascii"))
+                    proc.stdin.flush()
+
+                def read_event():
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, "unexpected EOF from worker")
+                    return json.loads(line)
+
+                params = {"prompt": "p", "negative": "", "width": 1024, "height": 1024,
+                          "seed": 1, "steps": 1, "cfg": 1, "sampler": "euler", "keepWarmSeconds": 15}
+                send({"cmd": "generate", "requestId": "r1", "gpu": "L40S", "params": params})
+                self.assertEqual(read_event(), {"event": "call", "requestId": "r1", "callId": "fc-w1"})
+                res1 = read_event()
+                self.assertEqual(res1, {"event": "result", "requestId": "r1", "size": 5})
+                self.assertEqual(proc.stdout.read(5), b"PNGr1")
+
+                # r2: terminateContainers=True
+                send({"cmd": "generate", "requestId": "r2", "gpu": "L40S", "params": params})
+                self.assertEqual(read_event(), {"event": "call", "requestId": "r2", "callId": "fc-w2"})
+                send({"cmd": "cancel", "requestId": "r2", "terminateContainers": True})
+                self.assertEqual(read_event(), {"event": "error", "requestId": "r2", "code": "cancel:Terminated"})
+
+                # r3: terminateContainers=False + ignore stale cancel for r1
+                send({"cmd": "generate", "requestId": "r3", "gpu": "L40S", "params": params})
+                self.assertEqual(read_event(), {"event": "call", "requestId": "r3", "callId": "fc-w3"})
+                send({"cmd": "cancel", "requestId": "r1", "terminateContainers": True})
+                send({"cmd": "cancel", "requestId": "r3", "terminateContainers": False})
+                self.assertEqual(read_event(), {"event": "error", "requestId": "r3", "code": "cancel:Terminated"})
+
+                # r4: worker remains healthy and serves next image
+                send({"cmd": "generate", "requestId": "r4", "gpu": "L40S", "params": params})
+                self.assertEqual(read_event(), {"event": "call", "requestId": "r4", "callId": "fc-w4"})
+                self.assertEqual(read_event(), {"event": "result", "requestId": "r4", "size": 5})
+                self.assertEqual(proc.stdout.read(5), b"PNGr4")
+
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=10), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     @patch("bridge.modal.App.lookup")
     @patch("bridge.Environment.from_name")
     @patch("bridge.modal.Cls.from_name")
@@ -157,6 +263,7 @@ with patch('modal.Cls.from_name') as lookup:
         self.assertEqual(trace.details(), {"site": "main.py:37", "exception": "ModuleNotFoundError",
                                           "hint": "MissingModule.comfy_extra"})
 
+    @patch("server.time.sleep")
     @patch("builtins.print")
     @patch("server.api")
     @patch("server.subprocess.Popen")
@@ -165,16 +272,19 @@ with patch('modal.Cls.from_name') as lookup:
     @patch.object(Path, "is_symlink", return_value=False)
     @patch.object(Path, "symlink_to")
     @patch("server.modal.is_local", return_value=False)
-    def test_local_method(self, local, link, is_link, mkdir, trace, popen, api, log):
+    def test_local_method(self, local, link, is_link, mkdir, trace, popen, api, log, sleep):
+        self.assertEqual(server.STARTUP_POLL_SECONDS, 0.2)
+        self.assertEqual(server.HISTORY_POLL_SECONDS, 0.1)
         studio = server.Studio()
         rid = "a" * 32
         popen.return_value.poll.return_value = None
         result = {"status": {"status_str": "success"},
                   "outputs": {"9": {"images": [{"filename": "a.png"}]}}}
-        api.side_effect = [{}, {"prompt_id": "job"}, {"job": result}]
+        api.side_effect = [server.URLError("booting"), {}, {"prompt_id": "job"}, {}, {"job": result}]
         with patch.object(Path, "read_bytes", return_value=b"png"), patch.object(Path, "unlink"):
             self.assertEqual(studio.generate.local(rid, {**self.p, "sampler": "er_sde"})[0], b"png")
-        self.assertEqual(api.call_args_list[1].args[1]["prompt"]["7"]["inputs"]["sampler_name"], "er_sde")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.2, 0.1])
+        self.assertEqual(api.call_args_list[2].args[1]["prompt"]["7"]["inputs"]["sampler_name"], "er_sde")
         self.assertIn("--disable-all-custom-nodes", popen.call_args.args[0])
         result["status"] = {"status_str": "error", "messages": [
             ["execution_error", {"exception_type": "OutOfMemoryError", "node_id": "7",

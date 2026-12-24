@@ -12,6 +12,7 @@
 using Microsoft.UI.Reactor;
 using Microsoft.UI.Reactor.Core;
 using static Microsoft.UI.Reactor.Factories;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Controls = Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.Storage.Pickers;
@@ -19,36 +20,210 @@ using System.Globalization;
 using System.Diagnostics;
 using Windows.ApplicationModel.DataTransfer;
 
-ReactorApp.Run<Studio>(new WindowSpec { Title = "Anima Studio", Width = 880, Height = 870, MinWidth = 400 });
+ReactorApp.Run<Studio>(new WindowSpec { Title = "Anima Studio", Width = 1180, Height = 880, MinWidth = 420, MinHeight = 520 });
+
+sealed record GeneratedImage(
+    int Number,
+    Guid RequestId,
+    string TempPath,
+    BitmapImage Thumbnail,
+    Parameters Parameters,
+    string RequestedGpu,
+    double ElapsedSeconds,
+    int PixelWidth,
+    int PixelHeight,
+    DateTimeOffset CreatedAt);
+
+static class StudioUi
+{
+    public static Element WrappingRow(double spacing, params Element[] children) =>
+        FlexRow(children) with
+        {
+            Wrap = Microsoft.UI.Reactor.Layout.FlexWrap.Wrap,
+            ColumnGap = spacing,
+            RowGap = spacing
+        };
+
+    public static async Task<BitmapImage> LoadBitmapFromFileAsync(string path, int? decodePixelWidth = null)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var randomAccess = file.AsRandomAccessStream();
+        var bitmap = new BitmapImage();
+        if (decodePixelWidth is int width && width > 0)
+            bitmap.DecodePixelWidth = width;
+        await bitmap.SetSourceAsync(randomAccess);
+        if (bitmap.PixelWidth == 0 || bitmap.PixelHeight == 0)
+            throw new InvalidDataException("The PNG could not be decoded.");
+        return bitmap;
+    }
+}
+
+sealed class PreviewWindow : Component
+{
+    readonly GeneratedImage item;
+    readonly Session session;
+    BitmapImage? fullImage;
+    string saveStatus = "";
+    string loadError = "";
+    bool saving;
+    bool loaded;
+
+    public PreviewWindow(GeneratedImage item, Session session)
+    {
+        this.item = item;
+        this.session = session;
+    }
+
+    public override Element Render()
+    {
+        var window = UseWindow();
+        var (_, update) = UseReducer(0, threadSafe: true);
+        void Refresh() => update(n => n + 1);
+
+        UseEffect(() =>
+        {
+            if (loaded) return;
+            loaded = true;
+            _ = LoadAsync(Refresh);
+        });
+
+        async Task LoadAsync(Action refresh)
+        {
+            try
+            {
+                fullImage = await StudioUi.LoadBitmapFromFileAsync(item.TempPath);
+                loadError = "";
+            }
+            catch (Exception e)
+            {
+                loadError = $"Failed to load preview: {e.GetType().Name}";
+            }
+            refresh();
+        }
+
+        async Task SaveAsync()
+        {
+            if (saving) return;
+            saving = true;
+            saveStatus = "";
+            Refresh();
+            try
+            {
+                var owner = window ?? throw new InvalidOperationException("Preview window is unavailable.");
+                var picker = new FileSavePicker(owner.AppWindow.Id)
+                {
+                    SuggestedStartLocation = PickerLocationId.PicturesLibrary,
+                    SuggestedFileName = $"Anima-{item.CreatedAt:yyyyMMdd-HHmmss}-{item.Number:D4}-s{item.Parameters.Seed}",
+                    DefaultFileExtension = ".png",
+                    ShowOverwritePrompt = true
+                };
+                picker.FileTypeChoices.Add("PNG", new List<string> { ".png" });
+                var result = await picker.PickSaveFileAsync();
+                if (result is null) return;
+                await session.SaveFileAsync(item.TempPath, result.Path, item.RequestId);
+                saveStatus = $"Saved: {result.Path}";
+            }
+            catch (Exception e)
+            {
+                saveStatus = $"Save failed: {e.GetType().Name}";
+                try { session.Log("save", $"Failed:{e.GetType().Name}:0x{e.HResult:X8}", item.RequestId); }
+                catch (Exception) { }
+            }
+            finally
+            {
+                saving = false;
+                Refresh();
+            }
+        }
+
+        string metadata = $"#{item.Number} · {item.PixelWidth}×{item.PixelHeight} · Seed: {item.Parameters.Seed} · " +
+                          $"{item.Parameters.Sampler} · Steps {item.Parameters.Steps} · " +
+                          $"CFG {item.Parameters.Cfg.ToString(CultureInfo.InvariantCulture)} · " +
+                          $"GPU: {item.RequestedGpu} · {item.ElapsedSeconds:F1}s";
+
+        var header = VStack(6,
+            StudioUi.WrappingRow(12,
+                Button("Save PNG As…", () => { _ = SaveAsync(); }).IsEnabled(!saving),
+                TextBlock(metadata).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center)),
+            saveStatus.Length > 0 ? TextBlock(saveStatus).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null,
+            loadError.Length > 0 ? TextBlock(loadError).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null
+        ).Padding(12);
+
+        Element body = fullImage is not null
+            ? Border(TextBlock(""))
+                .Background(new Microsoft.UI.Xaml.Media.ImageBrush
+                {
+                    ImageSource = fullImage,
+                    Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform
+                })
+                .AutomationName($"Preview #{item.Number}")
+                .Padding(8)
+            : Border(TextBlock(loadError.Length > 0 ? loadError : "Loading image…").Center());
+
+        return Grid(
+            columns: [GridSize.Star()],
+            rows: [GridSize.Auto, GridSize.Star()],
+            header.Grid(row: 0, column: 0),
+            body.Grid(row: 1, column: 0));
+    }
+}
 
 sealed class Studio : Component
 {
     static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnimaStudio");
-    Session run = new(Root);
+    readonly Session run = new(Root);
     readonly GenerationNotifications notifications = new(Root);
+    readonly SessionImageStore? imageStore;
+    readonly BridgeWorker worker;
+    readonly CountdownClock countdownClock = new();
+    readonly List<GeneratedImage> images = [];
+
     string keepWarm;
     bool notify = true, includePreview = true;
     string notificationStatus = "";
     string estimate = "";
-    Microsoft.UI.Dispatching.DispatcherQueueTimer? timer;
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? keepWarmTimer;
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? countdownTimer;
+
     string prompt, negative, width, height, seed, steps, cfg;
     int samplerIndex;
     int gpuIndex;
     string requestedGpu = "Default";
-    CancellationTokenSource? cancellation;
+
+    string timeLimit = GenerationTimer.DefaultInput;
+    string remainingDisplay = "05:00";
+    string applyNotice = "";
+    string timerNotice = "";
+
+    Parameters? appliedDraft;
+    string? appliedSnapshotKey;
+    bool lastUnappliedState;
+
+    bool running;
+    bool stopAfterCurrent;
+    bool cancelRequested;
+    bool terminateOnCancel;
+    bool appClosing;
+    string stopReason = "";
+    int nextImageNumber = 1;
+    int runGeneratedCount;
+    string? latestPngPath;
+    Guid? activeRequestId;
+    CancellationTokenSource? currentCallCts;
+
     string status = "Ready";
     string? callId;
     string? diagnostics;
     string copyStatus = "";
-    string saveStatus = "";
     ModalTarget target = ModalTarget.FromEnvironment();
-    byte[]? png;
-    BitmapImage? preview;
-    bool busy;
-    bool saving;
 
     public Studio()
     {
+        try { SessionImageStore.CleanupStaleSessions(Root); }
+        catch (Exception) { }
+        try { imageStore = new SessionImageStore(Root); }
+        catch (Exception e) { Fail("storage", e); }
+
         try
         {
             var settings = run.LoadSettings() ?? new();
@@ -57,16 +232,18 @@ sealed class Studio : Component
             includePreview = settings.IncludePreview;
         }
         catch (Exception e) { notify = includePreview = false; Fail("config", e); }
+        worker = new BridgeWorker(run, target: target);
+
         Parameters p;
         try { p = run.Load(); }
         catch (Exception e) { Fail("settings", e); p = new(); }
         prompt = p.Prompt ?? "";
-        keepWarm = p.KeepWarmSeconds.ToString();
+        keepWarm = p.KeepWarmSeconds.ToString(CultureInfo.InvariantCulture);
         negative = p.Negative ?? "";
-        width = p.Width.ToString();
-        height = p.Height.ToString();
-        seed = p.Seed.ToString();
-        steps = p.Steps.ToString();
+        width = p.Width.ToString(CultureInfo.InvariantCulture);
+        height = p.Height.ToString(CultureInfo.InvariantCulture);
+        seed = p.Seed.ToString(CultureInfo.InvariantCulture);
+        steps = p.Steps.ToString(CultureInfo.InvariantCulture);
         cfg = p.Cfg.ToString(CultureInfo.InvariantCulture);
         samplerIndex = Array.IndexOf(Samplers.Names, p.Sampler);
         if (samplerIndex < 0) status = "Unsupported sampler in generation.json. Select a sampler.";
@@ -76,35 +253,54 @@ sealed class Studio : Component
             if (gpuIndex < 0) status = "Unknown saved GPU. Select a GPU.";
         }
         catch (Exception e) { gpuIndex = -1; Fail("gpu", e); }
+        if (GenerationTimer.TryParseLimit(timeLimit, out int secs, out _))
+            remainingDisplay = GenerationTimer.FormatRemaining(secs);
     }
 
-    void ReportFailure(string summary, string code)
+    string CurrentDraftKey() =>
+        string.Join("\u001f", prompt, negative, width.Trim(), height.Trim(), steps.Trim(), cfg.Trim(), seed.Trim(),
+            samplerIndex >= 0 && samplerIndex < Samplers.Names.Length ? Samplers.Names[samplerIndex] : "?");
+
+    bool HasUnappliedChanges() =>
+        running && appliedSnapshotKey is not null && !string.Equals(CurrentDraftKey(), appliedSnapshotKey, StringComparison.Ordinal);
+
+    string FormatAppliedSummary()
+    {
+        if (appliedDraft is not { } p) return "(none)";
+        string flatPrompt = string.Join(" ", p.Prompt.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (flatPrompt.Length > 48) flatPrompt = flatPrompt[..48] + "…";
+        string seedLabel = p.Seed == -1 ? "random" : p.Seed.ToString(CultureInfo.InvariantCulture);
+        return $"{p.Width}×{p.Height} · {p.Sampler} · Steps {p.Steps} · CFG {p.Cfg.ToString(CultureInfo.InvariantCulture)} · Seed {seedLabel} · \"{flatPrompt}\"";
+    }
+
+    void ReportFailure(string summary, string code, Guid? requestId = null)
     {
         status = summary;
-        diagnostics = GenerationDiagnostics.Format(summary, code, run.Id, DateTimeOffset.UtcNow,
+        diagnostics = GenerationDiagnostics.Format(summary, code, requestId ?? run.Id, DateTimeOffset.UtcNow,
             target.App, target.Environment, target.Workspace, callId, requestedGpu);
         copyStatus = "";
     }
 
-    void Fail(string stage, Exception error)
+    void Fail(string stage, Exception error, Guid? requestId = null)
     {
         string code = $"{stage}:{error.GetType().Name}:0x{error.HResult:X8}";
         string summary = $"Operation failed: {stage}.";
-        try { run.Log(stage, code); }
+        try { run.Log(stage, code, requestId); }
         catch (Exception) { summary += " (log unavailable)"; }
-        ReportFailure(summary, code);
+        ReportFailure(summary, code, requestId);
     }
 
     void StartEstimate(int seconds, Action refresh)
     {
+        keepWarmTimer?.Stop();
         var clock = Stopwatch.StartNew();
         var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
-        timer = ticker;
+        keepWarmTimer = ticker;
         ticker.Interval = TimeSpan.FromSeconds(1);
         estimate = $"GPU keep-warm estimate: {seconds}s remaining";
         ticker.Tick += (_, _) =>
         {
-            if (ticker != timer) return;
+            if (ticker != keepWarmTimer || appClosing) return;
             int left = GenerationFeedback.Remaining(seconds, clock.Elapsed);
             estimate = left > 0 ? $"GPU keep-warm estimate: {left}s remaining" : "Keep-warm estimate elapsed";
             if (left == 0) ticker.Stop();
@@ -113,95 +309,375 @@ sealed class Studio : Component
         ticker.Start();
     }
 
-    async Task Generate(Action refresh)
+    void StartCountdownTimer(int limitSeconds, Action refresh)
     {
-        if (busy || saving || samplerIndex < 0 || gpuIndex < 0) return;
-        if (!int.TryParse(keepWarm, out int seconds) || seconds is < 2 or > 3600)
+        countdownTimer?.Stop();
+        countdownClock.StartOrReset(limitSeconds);
+        remainingDisplay = GenerationTimer.FormatRemaining(limitSeconds);
+        var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
+        countdownTimer = ticker;
+        ticker.Interval = TimeSpan.FromSeconds(1);
+        ticker.Tick += (_, _) =>
+        {
+            if (ticker != countdownTimer || appClosing || !running)
+            {
+                ticker.Stop();
+                return;
+            }
+            int remaining = countdownClock.RemainingSeconds;
+            remainingDisplay = GenerationTimer.FormatRemaining(remaining);
+            if (remaining <= 0)
+            {
+                // PUR-001: 00:00 到達で停止を確定させ、リセットによる取消しを許可しない。
+                if (!stopAfterCurrent)
+                {
+                    stopAfterCurrent = true;
+                    stopReason = "Time limit reached";
+                    status = "Time limit reached. Finishing current image and stopping…";
+                }
+                ticker.Stop();
+            }
+            refresh();
+        };
+        ticker.Start();
+    }
+
+    void StopCountdownTimer()
+    {
+        countdownTimer?.Stop();
+        countdownTimer = null;
+    }
+
+    void ResetTimer(Action refresh)
+    {
+        if (!GenerationTimer.CanReset(running, stopAfterCurrent, countdownClock.IsExpired))
+            return;
+        if (!GenerationTimer.TryParseLimit(timeLimit, out int limitSeconds, out string err))
+        {
+            timerNotice = err;
+            refresh();
+            return;
+        }
+        timerNotice = "";
+        StartCountdownTimer(limitSeconds, refresh);
+        refresh();
+    }
+
+    void StopAfterCurrent(Action refresh)
+    {
+        if (!running || stopAfterCurrent) return;
+        stopAfterCurrent = true;
+        stopReason = "Stopped after current image";
+        StopCountdownTimer();
+        status = "Stopping after the current image finishes…";
+        refresh();
+    }
+
+    void CancelNow(Action refresh)
+    {
+        if (!running) return;
+        stopAfterCurrent = true;
+        cancelRequested = true;
+        stopReason = "Cancelled";
+        StopCountdownTimer();
+        status = terminateOnCancel
+            ? "Requesting cancellation and container termination…"
+            : "Requesting cancellation (keeping container warm)…";
+        if (currentCallCts is { IsCancellationRequested: false } cts)
+            cts.Cancel();
+        refresh();
+    }
+
+    void ApplyDraft(Action refresh)
+    {
+        if (!running || appliedDraft is null) return;
+        if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, steps, cfg,
+                samplerIndex, appliedDraft.KeepWarmSeconds, out var updated, out string err))
+        {
+            applyNotice = $"Apply failed: {err} (keeping previous active settings)";
+            refresh();
+            return;
+        }
+        appliedDraft = updated;
+        appliedSnapshotKey = CurrentDraftKey();
+        lastUnappliedState = false;
+        applyNotice = "Applied. New settings will be used starting with the next image.";
+        refresh();
+    }
+
+    void StartContinuous(Action refresh)
+    {
+        if (running || samplerIndex < 0 || gpuIndex < 0) return;
+        if (imageStore is null)
+        {
+            status = "Temporary session storage is unavailable.";
+            refresh();
+            return;
+        }
+        if (!int.TryParse(keepWarm.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int keepWarmSeconds) ||
+            keepWarmSeconds is < 2 or > 3600)
         {
             status = "Keep warm must be an integer from 2 to 3600 seconds.";
             refresh();
             return;
         }
-        timer?.Stop();
-        timer = null;
-        estimate = notificationStatus = "";
-        var elapsed = Stopwatch.StartNew();
-        requestedGpu = Gpu.Options[gpuIndex].Id;
-        using var cancel = new CancellationTokenSource();
-        busy = true;
-        callId = null;
+        if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, steps, cfg,
+                samplerIndex, keepWarmSeconds, out var initialDraft, out string paramError))
+        {
+            status = paramError;
+            refresh();
+            return;
+        }
+        if (!GenerationTimer.TryParseLimit(timeLimit, out int limitSeconds, out string timerError))
+        {
+            timerNotice = timerError;
+            status = timerError;
+            refresh();
+            return;
+        }
+        _ = RunContinuousLoopAsync(initialDraft, limitSeconds, refresh);
+    }
+
+    async Task RunContinuousLoopAsync(Parameters initialDraft, int limitSeconds, Action refresh)
+    {
+        keepWarmTimer?.Stop();
+        keepWarmTimer = null;
+        estimate = notificationStatus = copyStatus = applyNotice = timerNotice = "";
         diagnostics = null;
-        copyStatus = "";
-        saveStatus = "";
-        png = null;
-        preview = null;
-        run = new(Root);
-        string stage = "input";
+        callId = null;
+        requestedGpu = Gpu.Options[gpuIndex].Id;
+        appliedDraft = initialDraft;
+        appliedSnapshotKey = CurrentDraftKey();
+        lastUnappliedState = false;
+        running = true;
+        stopAfterCurrent = false;
+        cancelRequested = false;
+        stopReason = "";
+        runGeneratedCount = 0;
+        latestPngPath = null;
+        bool failed = false;
+        var runClock = Stopwatch.StartNew();
+
+        StartCountdownTimer(limitSeconds, refresh);
+        try { await notifications.ResetAsync(notify); }
+        catch (Exception e) { notificationStatus = $"Notification setup failed: {e.GetType().Name}"; }
+        refresh();
+
         try
         {
-            var p = new Parameters(prompt, negative, int.Parse(width), int.Parse(height),
-                long.Parse(seed), int.Parse(steps), double.Parse(cfg, NumberStyles.Float, CultureInfo.InvariantCulture),
-                Samplers.Names[samplerIndex], seconds).Resolve();
-            status = $"Submitting to Modal… Seed: {p.Seed}";
-            refresh();
-            stage = "generate";
-            try { await notifications.ResetAsync(notify); }
-            catch (Exception e) { notificationStatus = $"Notification setup failed: {e.GetType().Name}"; }
-            var bytes = await run.Generate(p, onCall: id =>
+            while (!appClosing)
             {
-                callId = id;
-                cancellation = cancel;
-                status = $"Accepted by Modal; waiting for result. GPU request: {requestedGpu} | Seed: {p.Seed}";
+                if (stopAfterCurrent || cancelRequested) break;
+                if (countdownClock.IsExpired)
+                {
+                    stopAfterCurrent = true;
+                    stopReason = "Time limit reached";
+                    StopCountdownTimer();
+                    break;
+                }
+
+                var requestId = Guid.NewGuid();
+                activeRequestId = requestId;
+                callId = null;
+                var paramsForCall = appliedDraft!.Resolve();
+                int imageNumber = nextImageNumber;
+                var imageClock = Stopwatch.StartNew();
+                using var callCts = new CancellationTokenSource();
+                currentCallCts = callCts;
+
+                status = $"#{imageNumber}: Submitting to Modal… Seed: {paramsForCall.Seed}";
                 refresh();
-            }, gpu: requestedGpu, cancel: cancel.Token, target: target);
-            cancellation = null;
-            stage = "preview";
-            StartEstimate(seconds, refresh);
-            using var stream = new MemoryStream(bytes).AsRandomAccessStream();
-            var bitmap = new BitmapImage();
-            await bitmap.SetSourceAsync(stream);
-            if (bitmap.PixelWidth == 0 || bitmap.PixelHeight == 0)
-                throw new InvalidDataException("The PNG could not be decoded.");
-            preview = bitmap;
-            png = bytes;
-            status = $"Seed: {p.Seed} | Sampler: {p.Sampler} | GPU request: {requestedGpu}";
-            run.Log(stage, "Ready");
+
+                string stage = "generate";
+                try
+                {
+                    var bytes = await worker.GenerateAsync(
+                        requestId,
+                        paramsForCall,
+                        onCall: id =>
+                        {
+                            if (activeRequestId == requestId)
+                                callId = id;
+                            status = stopAfterCurrent
+                                ? $"#{imageNumber}: Finishing current image before stopping… GPU: {requestedGpu} | Seed: {paramsForCall.Seed}"
+                                : $"#{imageNumber}: Accepted by Modal; generating… GPU: {requestedGpu} | Seed: {paramsForCall.Seed}";
+                            refresh();
+                        },
+                        gpu: requestedGpu,
+                        terminateContainers: () => terminateOnCancel,
+                        cancel: callCts.Token);
+
+                    currentCallCts = null;
+                    stage = "storage";
+                    var (pixelWidth, pixelHeight) = SessionImageStore.ReadPngDimensions(bytes);
+                    var tempPath = await imageStore!.WriteTempPngAsync(imageNumber, requestId, bytes);
+                    stage = "thumbnail";
+                    var thumbnail = await StudioUi.LoadBitmapFromFileAsync(tempPath, decodePixelWidth: 240);
+
+                    var item = new GeneratedImage(
+                        imageNumber,
+                        requestId,
+                        tempPath,
+                        thumbnail,
+                        paramsForCall,
+                        requestedGpu,
+                        imageClock.Elapsed.TotalSeconds,
+                        pixelWidth,
+                        pixelHeight,
+                        DateTimeOffset.Now);
+
+                    images.Insert(0, item);
+                    nextImageNumber++;
+                    runGeneratedCount++;
+                    latestPngPath = tempPath;
+                    run.Log("preview", "Ready", requestId);
+
+                    if (stopAfterCurrent || cancelRequested)
+                    {
+                        status = $"Stopped after #{imageNumber} ({stopReason}). Generated {runGeneratedCount} image(s) in {runClock.Elapsed.TotalSeconds:F1}s.";
+                        break;
+                    }
+                    if (countdownClock.IsExpired)
+                    {
+                        stopAfterCurrent = true;
+                        stopReason = "Time limit reached";
+                        StopCountdownTimer();
+                        status = $"Time limit reached after #{imageNumber}. Generated {runGeneratedCount} image(s) in {runClock.Elapsed.TotalSeconds:F1}s.";
+                        break;
+                    }
+                    status = $"#{imageNumber} done ({item.ElapsedSeconds:F1}s). Starting next image…";
+                    refresh();
+                }
+                catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested")
+                {
+                    failed = true;
+                    ReportFailure("Wait timed out. Cancellation requested, not confirmed. Check Modal before retrying.", e.Code, requestId);
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    failed = true;
+                    ReportFailure("Local wait timed out. Remote state unknown. Check Modal before retrying.", "bridge:LocalWaitTimeout", requestId);
+                    break;
+                }
+                catch (BridgeFailure e)
+                {
+                    failed = true;
+                    ReportFailure(GenerationDiagnostics.Guidance(e.Code), e.Code, requestId);
+                    break;
+                }
+                catch (Exception e)
+                {
+                    failed = true;
+                    Fail(stage, e, requestId);
+                    break;
+                }
+                finally
+                {
+                    currentCallCts = null;
+                }
+            }
         }
-        catch (BridgeFailure e) when (e.Code == "remote:WaitTimeoutCancelRequested")
-        {
-            ReportFailure("Wait timed out. Cancellation requested, not confirmed. Check Modal before retrying.", e.Code);
-        }
-        catch (OperationCanceledException)
-        {
-            ReportFailure("Local wait timed out. Remote state unknown. Check Modal before retrying.", "bridge:LocalWaitTimeout");
-        }
-        catch (BridgeFailure e)
-        {
-            ReportFailure(GenerationDiagnostics.Guidance(e.Code), e.Code);
-        }
-        catch (Exception e) { Fail(stage, e); }
         finally
         {
-            cancellation = null;
-            try
+            StopCountdownTimer();
+            currentCallCts = null;
+            activeRequestId = null;
+            running = false;
+            appliedSnapshotKey = null;
+            lastUnappliedState = false;
+            if (!appClosing)
             {
-                if (stage != "input")
-                    notificationStatus += await notifications.ShowAsync(notify, includePreview, cancel.IsCancellationRequested,
-                        png, png is null ? status : $"{requestedGpu} · {elapsed.Elapsed.TotalSeconds:F1}s · Keep warm {seconds}s");
+                if (!failed && !cancelRequested)
+                {
+                    StartEstimate(initialDraft.KeepWarmSeconds, refresh);
+                    if (stopReason.Length == 0)
+                        status = $"Stopped. Generated {runGeneratedCount} image(s).";
+                }
+                try
+                {
+                    if (!cancelRequested && (failed || runGeneratedCount > 0))
+                    {
+                        string detail = failed
+                            ? status
+                            : $"{requestedGpu} · {runGeneratedCount} image(s) · {runClock.Elapsed.TotalSeconds:F1}s · Keep warm {initialDraft.KeepWarmSeconds}s";
+                        notificationStatus += await notifications.ShowRunResultAsync(
+                            notify, includePreview, cancelRequested, !failed, latestPngPath, detail);
+                    }
+                }
+                catch (Exception e) { notificationStatus = $"Notification failed: {e.GetType().Name}"; }
+                refresh();
             }
-            catch (Exception e) { notificationStatus = $"Notification failed: {e.GetType().Name}"; }
-            busy = false;
-            refresh();
         }
+    }
+
+    void OpenPreview(GeneratedImage item)
+    {
+        var key = WindowKey.Of($"preview-{item.RequestId:N}");
+        if (ReactorApp.FindWindow(key) is { } existing)
+        {
+            if (existing.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+                presenter.Restore();
+            existing.Activate();
+            return;
+        }
+        var win = ReactorApp.OpenWindow(
+            new WindowSpec
+            {
+                Key = key,
+                Title = $"Anima Preview #{item.Number} · Seed {item.Parameters.Seed}",
+                Width = 960,
+                Height = 900,
+                MinWidth = 400,
+                MinHeight = 360
+            },
+            () => new PreviewWindow(item, run));
+        win.Activate();
+    }
+
+    void CleanupOnClose()
+    {
+        if (appClosing) return;
+        appClosing = true;
+        keepWarmTimer?.Stop();
+        keepWarmTimer = null;
+        StopCountdownTimer();
+        try { currentCallCts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        worker.Dispose();
+        imageStore?.Dispose();
     }
 
     public override Element Render()
     {
         var (_, update) = UseReducer(0, threadSafe: true);
+        bool twoColumn = UseBreakpoint(880);
         void Refresh() => update(n => n + 1);
+
+        UseEffect(() =>
+        {
+            if (ReactorApp.PrimaryWindow is not { } primary) return () => { };
+            void OnClosed(object? sender, EventArgs args) => CleanupOnClose();
+            primary.Closed += OnClosed;
+            return () => primary.Closed -= OnClosed;
+        }, ReactorApp.PrimaryWindow);
+
+        // IME 変換中に毎文字再描画しないよう、未適用フラグが反転したときだけ更新する。
+        void UpdateDraft(Action assign)
+        {
+            assign();
+            if (!running) return;
+            bool unapplied = HasUnappliedChanges();
+            if (unapplied != lastUnappliedState)
+            {
+                lastUnappliedState = unapplied;
+                Refresh();
+            }
+        }
+
         void SelectGpu(int index)
         {
-            if (busy || index < 0 || index >= Gpu.Options.Length || index == gpuIndex) return;
+            if (running || index < 0 || index >= Gpu.Options.Length || index == gpuIndex) return;
             try
             {
                 run.SaveGpu(index);
@@ -211,25 +687,22 @@ sealed class Studio : Component
             catch (Exception e) { Fail("gpu", e); }
             Refresh();
         }
-        void Cancel()
-        {
-            if (cancellation is not { IsCancellationRequested: false } source) return;
-            status = "Requesting cancellation…";
-            source.Cancel();
-            Refresh();
-        }
+
         void SelectSampler(int index)
         {
             if (index < 0 || index >= Samplers.Names.Length || index == samplerIndex) return;
             if (samplerIndex < 0) status = "Ready";
             samplerIndex = index;
+            if (running) lastUnappliedState = HasUnappliedChanges();
             Refresh();
         }
+
         void OpenDashboard()
         {
             try { Process.Start(new ProcessStartInfo(target.Dashboard.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
             catch (Exception e) { Fail("dashboard", e); Refresh(); }
         }
+
         void CopyDiagnostics()
         {
             if (diagnostics is not { } text) return;
@@ -247,31 +720,7 @@ sealed class Studio : Component
             }
             Refresh();
         }
-        async Task Save()
-        {
-            if (png is not { } bytes || busy || saving) return;
-            saving = true;
-            saveStatus = "";
-            Refresh();
-            try
-            {
-                var window = ReactorApp.PrimaryWindow ?? throw new InvalidOperationException("The main window is unavailable.");
-                var picker = new FileSavePicker(window.AppWindow.Id)
-                {
-                    SuggestedStartLocation = PickerLocationId.PicturesLibrary,
-                    SuggestedFileName = $"Anima-{DateTime.Now:yyyyMMdd-HHmmss}",
-                    DefaultFileExtension = ".png",
-                    ShowOverwritePrompt = true
-                };
-                picker.FileTypeChoices.Add("PNG", new List<string> { ".png" });
-                var result = await picker.PickSaveFileAsync();
-                if (result is null) return;
-                await run.SaveAsync(bytes, result.Path);
-                saveStatus = $"Saved: {result.Path}";
-            }
-            catch (Exception e) { Fail("save", e); }
-            finally { saving = false; Refresh(); }
-        }
+
         static Element PromptBox(string label, string value, Action<string> change, double minHeight) =>
             TextBox(value, change).Header(label).AcceptsReturn(true).TextWrapping().MinHeight(minHeight)
                 .Set(box => Controls.ScrollViewer.SetHorizontalScrollBarVisibility(box, Controls.ScrollBarVisibility.Disabled))
@@ -292,47 +741,112 @@ sealed class Studio : Component
             }
         }
 
-        static Element WrappingRow(double spacing, params Element[] children) =>
-            FlexRow(children) with
-            {
-                Wrap = Microsoft.UI.Reactor.Layout.FlexWrap.Wrap,
-                ColumnGap = spacing,
-                RowGap = spacing
-            };
+        bool unappliedNow = HasUnappliedChanges();
+        string activeSummary = running
+            ? (unappliedNow
+                ? $"Unapplied edits — click 'Apply to Next' to update. Active: {FormatAppliedSummary()}"
+                : $"Active for next image: {FormatAppliedSummary()}")
+            : "Edits apply when you click Start.";
 
-        return ScrollViewer(VStack(10,
-            TextBlock("Anima Aesthetic 1.1"),
-            PromptBox("Prompt", prompt, v => prompt = v, 96),
-            PromptBox("Negative prompt", negative, v => negative = v, 72),
-            WrappingRow(8,
-                TextBox(width, v => width = v).Header("Width").Width(95),
-                TextBox(height, v => height = v).Header("Height").Width(95),
-                TextBox(steps, v => steps = v).Header("Steps").Width(95),
-                TextBox(cfg, v => cfg = v).Header("CFG").Width(95),
-                TextBox(seed, v => seed = v).Header("Seed (-1: random)").Width(220)),
-            WrappingRow(10,
-                ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").IsEnabled(!busy),
-                ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(320).IsEnabled(!busy),
-                TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(155).IsEnabled(!busy)),
-            WrappingRow(12,
-                CheckBox(notify, v => { notify = v; Refresh(); }, "Notify when in background").IsEnabled(!busy),
-                CheckBox(includePreview, v => { includePreview = v; Refresh(); }, "Include image preview").IsEnabled(notify && !busy)),
-            WrappingRow(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy && !saving && samplerIndex >= 0 && gpuIndex >= 0),
-                Button("Cancel", Cancel).IsEnabled(cancellation is { IsCancellationRequested: false }),
+        var feedbackLine = string.Join("   ", new[] { estimate, notificationStatus, copyStatus }.Where(s => s.Length > 0));
+        bool canResetTimer = GenerationTimer.CanReset(running, stopAfterCurrent, countdownClock.IsExpired);
+
+        Element leftPane = VStack(10,
+            SubHeading("Anima Aesthetic 1.1"),
+            PromptBox("Prompt", prompt, v => UpdateDraft(() => prompt = v), 96),
+            PromptBox("Negative prompt", negative, v => UpdateDraft(() => negative = v), 72),
+            StudioUi.WrappingRow(8,
+                TextBox(width, v => UpdateDraft(() => width = v)).Header("Width").Width(92),
+                TextBox(height, v => UpdateDraft(() => height = v)).Header("Height").Width(92),
+                TextBox(steps, v => UpdateDraft(() => steps = v)).Header("Steps").Width(92),
+                TextBox(cfg, v => UpdateDraft(() => cfg = v)).Header("CFG").Width(92),
+                TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180)),
+            StudioUi.WrappingRow(8,
+                ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler"),
+                Button("Apply to Next", () => ApplyDraft(Refresh)).IsEnabled(running && unappliedNow).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom)),
+            Caption(activeSummary).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
+            applyNotice.Length > 0 ? TextBlock(applyNotice).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null,
+            StudioUi.WrappingRow(10,
+                ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(280).IsEnabled(!running),
+                TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(150).IsEnabled(!running)),
+            StudioUi.WrappingRow(12,
+                CheckBox(notify, v => { notify = v; Refresh(); }, "Notify when in background"),
+                CheckBox(includePreview, v => { includePreview = v; Refresh(); }, "Include image preview").IsEnabled(notify)),
+            Card(VStack(8,
+                StudioUi.WrappingRow(10,
+                    TextBox(timeLimit, v => timeLimit = v).Header("Time limit [min or MM:SS]").Width(175),
+                    VStack(2, Caption("Remaining"), SubHeading(remainingDisplay)).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    Button("Start", () => StartContinuous(Refresh)).IsEnabled(!running && samplerIndex >= 0 && gpuIndex >= 0).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom),
+                    Button("Reset Timer", () => ResetTimer(Refresh)).IsEnabled(canResetTimer).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom),
+                    Button("Stop after current", () => StopAfterCurrent(Refresh)).IsEnabled(running && !stopAfterCurrent).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom)),
+                timerNotice.Length > 0 ? TextBlock(timerNotice).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null,
+                StudioUi.WrappingRow(10,
+                    Button("Cancel now", () => CancelNow(Refresh)).IsEnabled(running),
+                    CheckBox(terminateOnCancel, v => { terminateOnCancel = v; Refresh(); }, "Terminate container on cancel")))),
+            StudioUi.WrappingRow(10,
                 Button("Open Modal Dashboard", OpenDashboard),
                 Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
-            TextBlock(string.Join("   ", new[] { estimate, notificationStatus, copyStatus }.Where(s => s.Length > 0))).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
+            feedbackLine.Length > 0 ? TextBlock(feedbackLine).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null,
             TextBlock(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
             TextBlock(callId is null ? $"Modal app: {target.App}" : $"Modal app: {target.App} | Call ID: {callId}").TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
-            diagnostics is null ? TextBlock("") : TextBox(diagnostics).Header("Diagnostics")
-                .IsReadOnly(true).AcceptsReturn(true).TextWrapping().Height(185),
-            preview is null ? TextBlock("") : VStack(8,
-                Button("Save PNG As…", () => { _ = Save(); }).IsEnabled(!busy && !saving),
-                TextBlock(saveStatus).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
-                Border(TextBlock("")).Background(new Microsoft.UI.Xaml.Media.ImageBrush { ImageSource = preview, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }).AutomationName("Preview").Height(420))
-        ).Padding(20)) with
+            diagnostics is null ? null : TextBox(diagnostics).Header("Diagnostics")
+                .IsReadOnly(true).AcceptsReturn(true).TextWrapping().Height(180)
+        ).Padding(20);
+
+        Element RenderThumbnailCard(GeneratedImage item) =>
+            Card(VStack(8,
+                Border(TextBlock(""))
+                    .Background(new Microsoft.UI.Xaml.Media.ImageBrush
+                    {
+                        ImageSource = item.Thumbnail,
+                        Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform
+                    })
+                    .AutomationName($"Thumbnail #{item.Number}")
+                    .Height(168)
+                    .IsTabStop(true)
+                    .OnTapped((_, _) => OpenPreview(item))
+                    .OnKeyDown((_, e) =>
+                    {
+                        if (e.Key is Windows.System.VirtualKey.Enter or Windows.System.VirtualKey.Space)
+                        {
+                            e.Handled = true;
+                            OpenPreview(item);
+                        }
+                    }),
+                BodyStrong($"#{item.Number} · {item.PixelWidth}×{item.PixelHeight}"),
+                Caption($"Seed {item.Parameters.Seed} · {item.ElapsedSeconds:F1}s"),
+                Button("Open Preview", () => OpenPreview(item))
+            )).Width(200).WithKey(item.RequestId.ToString("N"));
+
+        Element galleryContent = images.Count == 0
+            ? Caption("No images generated in this session yet.")
+            : StudioUi.WrappingRow(12, images.Select(RenderThumbnailCard).ToArray());
+
+        Element rightPane = VStack(12,
+            SubHeading($"Generated Images ({images.Count})"),
+            Caption("Select any image to open a modeless preview window for full-size view, side-by-side comparison, and PNG saving.").TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
+            galleryContent
+        ).Padding(20);
+
+        if (twoColumn)
         {
-            // 子要素の測定幅を表示領域に制限し、長文は縦方向に伸ばす。
+            return Grid(
+                columns: [GridSize.Px(500), GridSize.Star()],
+                rows: [GridSize.Star()],
+                (ScrollViewer(leftPane) with
+                {
+                    HorizontalScrollMode = Controls.ScrollMode.Disabled,
+                    HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
+                }).Grid(row: 0, column: 0),
+                (ScrollViewer(rightPane) with
+                {
+                    HorizontalScrollMode = Controls.ScrollMode.Disabled,
+                    HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
+                }).Grid(row: 0, column: 1));
+        }
+
+        return ScrollViewer(VStack(16, leftPane, rightPane)) with
+        {
             HorizontalScrollMode = Controls.ScrollMode.Disabled,
             HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
         };
