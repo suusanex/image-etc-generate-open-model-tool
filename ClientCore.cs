@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -27,7 +30,7 @@ static class Samplers
 
 record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
     int Height = 1024, long Seed = -1, int Steps = 30, double Cfg = 4, string Sampler = Samplers.Default,
-    int KeepWarmSeconds = 60)
+    int KeepWarmSeconds = 15)
 {
     public Parameters Resolve()
     {
@@ -39,6 +42,65 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
         if (!Samplers.Names.Contains(Sampler))
             throw new ArgumentException("Unsupported sampler.", nameof(Sampler));
         return Seed == -1 ? this with { Seed = Random.Shared.NextInt64() } : this;
+    }
+
+    public static bool TryParseDraft(string? prompt, string? negative, string? widthText, string? heightText,
+        string? seedText, string? stepsText, string? cfgText, int samplerIndex, int keepWarmSeconds,
+        out Parameters result, out string error)
+    {
+        result = default!;
+        if (samplerIndex < 0 || samplerIndex >= Samplers.Names.Length)
+        {
+            error = "Select a supported sampler.";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            error = "Prompt is required.";
+            return false;
+        }
+        static bool Size(int n) => n is >= 64 and <= 2048 && n % 8 == 0;
+        if (!int.TryParse(widthText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) ||
+            !int.TryParse(heightText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) ||
+            !Size(w) || !Size(h))
+        {
+            error = "Width and Height must be multiples of 8 from 64 to 2048.";
+            return false;
+        }
+        if (!int.TryParse(stepsText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int s) ||
+            s is < 1 or > 100)
+        {
+            error = "Steps must be an integer from 1 to 100.";
+            return false;
+        }
+        if (!double.TryParse(cfgText?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double c) ||
+            !double.IsFinite(c) || c is < 0 or > 100)
+        {
+            error = "CFG must be a number from 0 to 100.";
+            return false;
+        }
+        if (!long.TryParse(seedText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long seed) ||
+            seed < -1)
+        {
+            error = "Seed must be -1 or a non-negative integer.";
+            return false;
+        }
+        if (keepWarmSeconds is < 2 or > 3600)
+        {
+            error = "Keep warm must be an integer from 2 to 3600 seconds.";
+            return false;
+        }
+        var candidate = new Parameters(prompt, negative ?? "", w, h, seed, s, c,
+            Samplers.Names[samplerIndex], keepWarmSeconds);
+        try { _ = candidate.Resolve(); }
+        catch (ArgumentException)
+        {
+            error = "Invalid generation parameters.";
+            return false;
+        }
+        result = candidate;
+        error = "";
+        return true;
     }
 }
 
@@ -52,6 +114,172 @@ static class GenerationFeedback
     public static int Remaining(int seconds, TimeSpan elapsed) => Math.Max(0, seconds - (int)elapsed.TotalSeconds);
     public static bool ShouldNotify(bool enabled, bool foreground, bool cancelled) =>
         enabled && !foreground && !cancelled;
+}
+
+static class GenerationTimer
+{
+    public const string DefaultInput = "5";
+    public const int MinSeconds = 10;
+    public const int MaxSeconds = 120 * 60;
+
+    public static bool TryParseLimit(string? text, out int totalSeconds, out string error)
+    {
+        totalSeconds = 0;
+        var trimmed = text?.Trim() ?? "";
+        if (trimmed.Length == 0)
+        {
+            error = "Time limit is required (minutes 1–120 or MM:SS).";
+            return false;
+        }
+        if (trimmed.Contains(':'))
+        {
+            var parts = trimmed.Split(':');
+            if (parts.Length != 2 ||
+                !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out int mins) ||
+                !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out int secs) ||
+                parts[1].Length != 2 || secs is < 0 or >= 60 || mins < 0 || mins > 120)
+            {
+                error = "Time limit MM:SS must be between 00:10 and 120:00.";
+                return false;
+            }
+            int total = mins * 60 + secs;
+            if (total is < MinSeconds or > MaxSeconds)
+            {
+                error = "Time limit MM:SS must be between 00:10 and 120:00.";
+                return false;
+            }
+            totalSeconds = total;
+            error = "";
+            return true;
+        }
+        if (!int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out int minutes) ||
+            minutes is < 1 or > 120)
+        {
+            error = "Time limit must be integer minutes 1–120 or MM:SS (00:10–120:00).";
+            return false;
+        }
+        totalSeconds = minutes * 60;
+        error = "";
+        return true;
+    }
+
+    public static string FormatRemaining(int seconds)
+    {
+        int clamped = Math.Max(0, seconds);
+        return $"{clamped / 60:D2}:{clamped % 60:D2}";
+    }
+
+    // PUR-001: カウントダウン途中かつ停止確定前のみリセットを許可し、満了後の停止取消しを防ぐ。
+    public static bool CanReset(bool running, bool stopAfterCurrent, bool isExpired) =>
+        running && !stopAfterCurrent && !isExpired;
+}
+
+sealed class CountdownClock
+{
+    readonly Func<TimeSpan> elapsedSource;
+    readonly Stopwatch? stopwatch;
+    TimeSpan origin;
+
+    public CountdownClock(Func<TimeSpan>? elapsedSource = null)
+    {
+        if (elapsedSource is null)
+        {
+            stopwatch = Stopwatch.StartNew();
+            this.elapsedSource = () => stopwatch.Elapsed;
+        }
+        else
+        {
+            this.elapsedSource = elapsedSource;
+        }
+    }
+
+    public int LimitSeconds { get; private set; }
+
+    public void StartOrReset(int limitSeconds)
+    {
+        if (limitSeconds is < GenerationTimer.MinSeconds or > GenerationTimer.MaxSeconds)
+            throw new ArgumentOutOfRangeException(nameof(limitSeconds));
+        LimitSeconds = limitSeconds;
+        origin = elapsedSource();
+    }
+
+    public int RemainingSeconds => GenerationFeedback.Remaining(LimitSeconds, elapsedSource() - origin);
+    public bool IsExpired => LimitSeconds > 0 && RemainingSeconds <= 0;
+}
+
+sealed class SessionImageStore : IDisposable
+{
+    static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
+    readonly FileStream lockStream;
+    bool disposed;
+
+    public string SessionId { get; }
+    public string SessionDirectory { get; }
+
+    public SessionImageStore(string root, string? sessionId = null)
+    {
+        SessionId = sessionId ?? Guid.NewGuid().ToString("N");
+        SessionDirectory = Path.Combine(root, "sessions", SessionId);
+        Directory.CreateDirectory(SessionDirectory);
+        var lockPath = Path.Combine(SessionDirectory, ".lock");
+        lockStream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    public static void CleanupStaleSessions(string root, string? activeSessionId = null)
+    {
+        var sessionsRoot = Path.Combine(root, "sessions");
+        if (!Directory.Exists(sessionsRoot)) return;
+        foreach (var dir in Directory.GetDirectories(sessionsRoot))
+        {
+            var name = Path.GetFileName(dir);
+            if (activeSessionId is not null && string.Equals(name, activeSessionId, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var lockPath = Path.Combine(dir, ".lock");
+            try
+            {
+                using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) { }
+                Directory.Delete(dir, true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    public static (int Width, int Height) ReadPngDimensions(ReadOnlySpan<byte> png)
+    {
+        if (png.Length < 24 || !png.StartsWith(PngSignature) ||
+            png[12] != (byte)'I' || png[13] != (byte)'H' || png[14] != (byte)'D' || png[15] != (byte)'R')
+            throw new InvalidDataException("Invalid PNG header.");
+        int width = BinaryPrimitives.ReadInt32BigEndian(png.Slice(16, 4));
+        int height = BinaryPrimitives.ReadInt32BigEndian(png.Slice(20, 4));
+        if (width <= 0 || height <= 0)
+            throw new InvalidDataException("Invalid PNG dimensions.");
+        return (width, height);
+    }
+
+    public async Task<string> WriteTempPngAsync(int number, Guid requestId, byte[] png)
+    {
+        _ = ReadPngDimensions(png);
+        Directory.CreateDirectory(SessionDirectory);
+        var path = Path.Combine(SessionDirectory, $"{number:D4}-{requestId:N}.png");
+        await File.WriteAllBytesAsync(path, png);
+        return path;
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        try { lockStream.Dispose(); }
+        catch (IOException) { }
+        try
+        {
+            if (Directory.Exists(SessionDirectory))
+                Directory.Delete(SessionDirectory, true);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 }
 
 record ModalTarget(string App = "anima-studio", string Environment = "main", string? Workspace = null)
@@ -126,10 +354,17 @@ sealed class BridgeFailure(string code) : IOException(code)
     public string Code { get; } = code;
 }
 
+record WorkerGenerateCommand(string Cmd, string RequestId, string Gpu, Parameters Params);
+record WorkerCancelCommand(string Cmd, string RequestId, bool TerminateContainers);
+record WorkerEvent(string Event, string RequestId, string? CallId = null, int Size = 0, string? Code = null);
+
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(Parameters))]
 [JsonSerializable(typeof(ModalSettings))]
 [JsonSerializable(typeof(Entry))]
+[JsonSerializable(typeof(WorkerGenerateCommand))]
+[JsonSerializable(typeof(WorkerCancelCommand))]
+[JsonSerializable(typeof(WorkerEvent))]
 partial class Wire : JsonSerializerContext;
 
 class Session(string root)
@@ -138,10 +373,10 @@ class Session(string root)
     public Guid Id { get; } = Guid.NewGuid();
     readonly Stopwatch elapsed = Stopwatch.StartNew();
 
-    public void Log(string stage, string result)
+    public void Log(string stage, string result, Guid? requestId = null)
     {
         Directory.CreateDirectory(root);
-        var entry = new Entry(DateTimeOffset.UtcNow, Id, stage, elapsed.ElapsedMilliseconds, result);
+        var entry = new Entry(DateTimeOffset.UtcNow, requestId ?? Id, stage, elapsed.ElapsedMilliseconds, result);
         File.AppendAllText(LogPath, JsonSerializer.Serialize(entry, Wire.Default.Entry) + Environment.NewLine);
     }
 
@@ -222,17 +457,12 @@ class Session(string root)
         var bytes = buffer.ToArray();
         if (child.ExitCode != 0)
         {
-            string code = System.Text.Encoding.ASCII.GetString(bytes);
-            code = Regex.IsMatch(code, @"\A(input|lookup|method|enqueue|remote|cancel|setup|startup|submit|history|execute|read):[A-Za-z0-9_.-]{1,120}\z")
-                ? code : "Unknown";
+            string code = Encoding.ASCII.GetString(bytes);
+            code = BridgeCode.Sanitize(code);
             Log("bridge", $"Exit{child.ExitCode}:{code}");
             throw new BridgeFailure(code);
         }
-        if (!bytes.AsSpan().StartsWith(new byte[] {137, 80, 78, 71, 13, 10, 26, 10}))
-        {
-            Log("bridge", "InvalidPngSignature");
-            throw new InvalidDataException();
-        }
+        _ = SessionImageStore.ReadPngDimensions(bytes);
         Log("bridge", "Received");
         return bytes;
     }
@@ -259,5 +489,250 @@ class Session(string root)
             throw new ArgumentException("Expected an absolute .png path.", nameof(path));
         await File.WriteAllBytesAsync(path, png);
         Log("save", "Saved");
+    }
+
+    public async Task SaveFileAsync(string sourcePngPath, string destinationPath, Guid? requestId = null)
+    {
+        if (!Path.IsPathFullyQualified(destinationPath) || !Path.GetExtension(destinationPath).Equals(".png", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Expected an absolute .png path.", nameof(destinationPath));
+        if (!File.Exists(sourcePngPath))
+            throw new FileNotFoundException("Temporary PNG file not found.", sourcePngPath);
+        await using var source = new FileStream(sourcePngPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        await using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+        await source.CopyToAsync(destination);
+        Log("save", "Saved", requestId);
+    }
+}
+
+static class BridgeCode
+{
+    public static string Sanitize(string? code) =>
+        code is not null && Regex.IsMatch(code, @"\A(input|lookup|method|enqueue|remote|cancel|setup|startup|submit|history|execute|read):[A-Za-z0-9_.-]{1,120}\z")
+            ? code : "Unknown";
+}
+
+sealed class BridgeWorker(Session session, string script = "bridge.py", ModalTarget? target = null) : IAsyncDisposable, IDisposable
+{
+    const int MaxHeaderBytes = 64 * 1024;
+    readonly Lock writeLock = new();
+    Process? child;
+    Task? stderrDrain;
+    ModalTarget? runningTarget;
+    bool disposed;
+
+    void EnsureStarted()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (child is { HasExited: false } && Equals(runningTarget, target)) return;
+        KillAndReset();
+        var startInfo = new ProcessStartInfo(@".venv\Scripts\python.exe")
+        {
+            ArgumentList = { script, "--worker" },
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        if (target is not null)
+        {
+            startInfo.Environment["ANIMA_MODAL_APP"] = target.App;
+            startInfo.Environment["ANIMA_MODAL_ENVIRONMENT"] = target.Environment;
+        }
+        var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start bridge worker.");
+        child = process;
+        runningTarget = target;
+        // 生の標準エラー出力は破棄しつつ排出し、パイプ詰まりとログ漏洩を防ぐ。
+        stderrDrain = Task.Run(async () =>
+        {
+            try
+            {
+                while (await process.StandardError.ReadLineAsync() is not null) { }
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        });
+    }
+
+    public async Task<byte[]> GenerateAsync(Guid requestId, Parameters input, Action<string>? onCall = null,
+        string gpu = "Default", Func<bool>? terminateContainers = null, CancellationToken cancel = default)
+    {
+        var resolved = input.Resolve();
+        string rid = requestId.ToString("N");
+        EnsureStarted();
+        var process = child!;
+        var stdin = process.StandardInput.BaseStream;
+        var stdout = process.StandardOutput.BaseStream;
+
+        session.Log("bridge", $"Start:{gpu}", requestId);
+        var command = JsonSerializer.SerializeToUtf8Bytes(
+            new WorkerGenerateCommand("generate", rid, gpu, resolved), Wire.Default.WorkerGenerateCommand);
+        lock (writeLock)
+        {
+            stdin.Write(command);
+            stdin.WriteByte((byte)'\n');
+            stdin.Flush();
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+        using var timeoutReg = timeout.Token.Register(() => KillAndReset());
+        using var cancelReg = cancel.Register(() =>
+        {
+            bool terminate = terminateContainers?.Invoke() ?? false;
+            var cancelBytes = JsonSerializer.SerializeToUtf8Bytes(
+                new WorkerCancelCommand("cancel", rid, terminate), Wire.Default.WorkerCancelCommand);
+            lock (writeLock)
+            {
+                try
+                {
+                    if (child == process && !process.HasExited)
+                    {
+                        stdin.Write(cancelBytes);
+                        stdin.WriteByte((byte)'\n');
+                        stdin.Flush();
+                    }
+                }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+        });
+
+        try
+        {
+            bool callRecorded = false;
+            while (true)
+            {
+                var line = await ReadLineAsciiAsync(stdout, timeout.Token);
+                if (line is null)
+                    throw new IOException("Bridge worker exited unexpectedly.");
+                var evt = JsonSerializer.Deserialize(line, Wire.Default.WorkerEvent)
+                    ?? throw new InvalidDataException("Invalid worker event.");
+                if (!string.Equals(evt.RequestId, rid, StringComparison.Ordinal))
+                    throw new InvalidDataException("Unexpected worker requestId.");
+                switch (evt.Event)
+                {
+                    case "call":
+                        if (!callRecorded && evt.CallId is not null && Regex.IsMatch(evt.CallId, @"\Afc-[A-Za-z0-9]{1,64}\z"))
+                        {
+                            callRecorded = true;
+                            session.Log("enqueue", evt.CallId, requestId);
+                            onCall?.Invoke(evt.CallId);
+                        }
+                        break;
+                    case "result":
+                        if (evt.Size <= 0 || evt.Size > 128 * 1024 * 1024)
+                            throw new InvalidDataException("Invalid PNG size from worker.");
+                        var bytes = new byte[evt.Size];
+                        await stdout.ReadExactlyAsync(bytes, timeout.Token);
+                        _ = SessionImageStore.ReadPngDimensions(bytes);
+                        session.Log("bridge", "Received", requestId);
+                        return bytes;
+                    case "error":
+                        string code = BridgeCode.Sanitize(evt.Code);
+                        session.Log("bridge", $"Error:{code}", requestId);
+                        throw new BridgeFailure(code);
+                    default:
+                        throw new InvalidDataException("Unknown worker event type.");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            session.Log("bridge", "LocalWaitTimeout", requestId);
+            KillAndReset();
+            throw;
+        }
+        catch (BridgeFailure)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            KillAndReset();
+            throw;
+        }
+    }
+
+    // StreamReader の先読みで直後の PNG バイナリを消費しないよう、同一ストリームを1バイト単位で読む。
+    static async Task<string?> ReadLineAsciiAsync(Stream stream, CancellationToken ct)
+    {
+        var one = new byte[1];
+        using var header = new MemoryStream(128);
+        while (true)
+        {
+            int read = await stream.ReadAsync(one.AsMemory(0, 1), ct);
+            if (read == 0)
+                return header.Length == 0 ? null : Encoding.ASCII.GetString(header.ToArray());
+            byte b = one[0];
+            if (b == (byte)'\n')
+                return Encoding.ASCII.GetString(header.ToArray());
+            if (b != (byte)'\r')
+            {
+                if (header.Length >= MaxHeaderBytes)
+                    throw new InvalidDataException("Worker header line too long.");
+                header.WriteByte(b);
+            }
+        }
+    }
+
+    void KillAndReset()
+    {
+        Process? current;
+        lock (writeLock)
+        {
+            current = child;
+            child = null;
+            runningTarget = null;
+        }
+        if (current is null) return;
+        try
+        {
+            if (!current.HasExited)
+                current.Kill(true);
+        }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+        finally { current.Dispose(); }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (disposed) return;
+        disposed = true;
+        Process? current;
+        lock (writeLock)
+        {
+            current = child;
+            child = null;
+            runningTarget = null;
+        }
+        if (current is not null)
+        {
+            try
+            {
+                current.StandardInput.Close();
+                using var exitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                await current.WaitForExitAsync(exitCts.Token);
+            }
+            catch (Exception)
+            {
+                try { if (!current.HasExited) current.Kill(true); }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+            finally { current.Dispose(); }
+        }
+        if (stderrDrain is not null)
+        {
+            try { await stderrDrain; }
+            catch (Exception) { }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        KillAndReset();
     }
 }

@@ -18,6 +18,8 @@ revision = "f973fc41ec7545364ac9776c2440285f43ff2a30"
 unet = "anima-aesthetic-v1.1.safetensors"
 clip = "qwen_3_06b_base.safetensors"
 vae = "qwen_image_vae.safetensors"
+STARTUP_POLL_SECONDS = 0.2
+HISTORY_POLL_SECONDS = 0.1
 base = modal.Image.debian_slim(python_version="3.12")
 
 
@@ -175,7 +177,7 @@ class Studio:
                     if time.monotonic() - start > 120:
                         details = self.trace.details()
                         raise
-                    time.sleep(1)
+                    time.sleep(STARTUP_POLL_SECONDS)
             self.trace.ready = True
             enter("submit")
             graph["9"]["inputs"]["filename_prefix"] = "result_" + request_id
@@ -185,7 +187,7 @@ class Studio:
                 if self.process.poll() is not None:
                     problem = f"Exit{self.process.returncode}"
                     return None, stage, problem
-                time.sleep(1)
+                time.sleep(HISTORY_POLL_SECONDS)
             if record["status"]["status_str"] != "success":
                 problem = execution_error(record["status"])
                 stage = "execute"

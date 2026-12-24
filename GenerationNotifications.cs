@@ -11,6 +11,14 @@ sealed class GenerationNotifications(string root)
     string? thumbnail;
     bool closed;
 
+    static bool IsAnyAppWindowActive()
+    {
+        var windows = ReactorApp.Windows;
+        if (windows.Count > 0)
+            return windows.Any(w => w.IsActive);
+        return ReactorApp.PrimaryWindow?.IsActive ?? false;
+    }
+
     public async Task ResetAsync(bool enabled)
     {
         var window = ReactorApp.PrimaryWindow;
@@ -80,11 +88,37 @@ sealed class GenerationNotifications(string root)
         return new Uri(path);
     }
 
+    public async Task<string> ShowRunResultAsync(bool enabled, bool includePreview, bool cancelled,
+        bool succeeded, string? latestPngPath, string detail)
+    {
+        var window = ReactorApp.PrimaryWindow;
+        if (closed || manager is null || window is null ||
+            !GenerationFeedback.ShouldNotify(enabled, IsAnyAppWindowActive(), cancelled)) return "";
+        var builder = new AppNotificationBuilder()
+            .AddText(succeeded ? "Image generation completed" : "Image generation failed")
+            .AddText(detail);
+        string warning = "";
+        if (succeeded && includePreview && !string.IsNullOrEmpty(latestPngPath) && File.Exists(latestPngPath))
+        {
+            try
+            {
+                var bytes = await File.ReadAllBytesAsync(latestPngPath);
+                builder.SetInlineImage(await MakePreviewAsync(bytes));
+            }
+            catch (Exception) { DeleteThumbnail(); warning = "Notification preview unavailable."; }
+        }
+        if (closed || IsAnyAppWindowActive()) { DeleteThumbnail(); return ""; }
+        var notification = builder.BuildNotification();
+        notification.Tag = Tag;
+        manager.Show(notification);
+        return warning;
+    }
+
     public async Task<string> ShowAsync(bool enabled, bool includePreview, bool cancelled, byte[]? png, string detail)
     {
         var window = ReactorApp.PrimaryWindow;
         if (closed || manager is null || window is null ||
-            !GenerationFeedback.ShouldNotify(enabled, window.IsActive, cancelled)) return "";
+            !GenerationFeedback.ShouldNotify(enabled, IsAnyAppWindowActive(), cancelled)) return "";
         var builder = new AppNotificationBuilder()
             .AddText(png is null ? "Image generation failed" : "Image generation completed")
             .AddText(detail);
@@ -94,7 +128,7 @@ sealed class GenerationNotifications(string root)
             try { builder.SetInlineImage(await MakePreviewAsync(png)); }
             catch (Exception) { DeleteThumbnail(); warning = "Notification preview unavailable."; }
         }
-        if (closed || window.IsActive) { DeleteThumbnail(); return ""; }
+        if (closed || IsAnyAppWindowActive()) { DeleteThumbnail(); return ""; }
         var notification = builder.BuildNotification();
         notification.Tag = Tag;
         manager.Show(notification);

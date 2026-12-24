@@ -26,7 +26,7 @@ try
     run.SaveGpu(a10);
     if (new Session(root).LoadGpu() != a10) throw new Exception("GPU persistence");
     var p = run.Load();
-    if (p.KeepWarmSeconds != 60 || run.LoadSettings() is not { NotifyOnCompletion: true, IncludePreview: true })
+    if (p.KeepWarmSeconds != 15 || run.LoadSettings() is not { NotifyOnCompletion: true, IncludePreview: true })
         throw new Exception("Feedback defaults");
     File.WriteAllText(settingsPath, """{"notifyOnCompletion":false,"includePreview":false}""");
     if (run.LoadSettings() is not { NotifyOnCompletion: false, IncludePreview: false })
@@ -36,6 +36,52 @@ try
         !GenerationFeedback.ShouldNotify(true, false, false) || GenerationFeedback.ShouldNotify(true, true, false) ||
         GenerationFeedback.ShouldNotify(true, false, true) || GenerationFeedback.ShouldNotify(false, false, false))
         throw new Exception("Generation feedback");
+
+    // Draft parsing & random seed preservation for continuous apply
+    if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 3, 15,
+            out var draft, out var draftErr) || draftErr.Length != 0)
+        throw new Exception($"Valid draft failed: {draftErr}");
+    if (draft.Seed != -1) throw new Exception("Draft should keep Seed=-1 unresolved");
+    var seedA = draft.Resolve().Seed;
+    var seedB = draft.Resolve().Seed;
+    if (seedA < 0 || seedB < 0 || seedA == seedB) throw new Exception("Random seed resolution");
+    if (Parameters.TryParseDraft("   ", "", "1024", "1024", "-1", "20", "4", 0, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "65", "1024", "-1", "20", "4", 0, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "1024", "1024", "-2", "20", "4", 0, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "0", "4", 0, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "20", "NaN", 0, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "20", "4", -1, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "20", "4", 0, 1, out _, out _))
+        throw new Exception("Accepted invalid draft");
+
+    // Timer parsing, countdown reset, and PUR-001 post-expiry lockout
+    if (!GenerationTimer.TryParseLimit("5", out int lim5, out _) || lim5 != 300 ||
+        GenerationTimer.FormatRemaining(lim5) != "05:00" ||
+        !GenerationTimer.TryParseLimit("0:30", out int lim30, out _) || lim30 != 30 ||
+        GenerationTimer.FormatRemaining(lim30) != "00:30" ||
+        !GenerationTimer.TryParseLimit("120:00", out int limMax, out _) || limMax != 7200)
+        throw new Exception("Timer limit parsing");
+    foreach (var badLimit in new[] { "", "0", "-1", "121", "0:09", "1:60", "120:01", "5:5", "abc" })
+    {
+        if (GenerationTimer.TryParseLimit(badLimit, out _, out _))
+            throw new Exception($"Accepted invalid time limit: {badLimit}");
+    }
+    TimeSpan fakeNow = TimeSpan.Zero;
+    var clock = new CountdownClock(() => fakeNow);
+    clock.StartOrReset(60);
+    fakeNow = TimeSpan.FromSeconds(45);
+    if (clock.RemainingSeconds != 15 || clock.IsExpired) throw new Exception("Clock midpoint");
+    if (!GenerationTimer.CanReset(running: true, stopAfterCurrent: false, isExpired: clock.IsExpired))
+        throw new Exception("CanReset should allow active countdown");
+    clock.StartOrReset(120);
+    if (clock.RemainingSeconds != 120 || clock.IsExpired) throw new Exception("Clock reset");
+    fakeNow = TimeSpan.FromSeconds(165);
+    if (clock.RemainingSeconds != 0 || !clock.IsExpired) throw new Exception("Clock expiry");
+    if (GenerationTimer.CanReset(running: true, stopAfterCurrent: false, isExpired: clock.IsExpired) ||
+        GenerationTimer.CanReset(running: true, stopAfterCurrent: true, isExpired: false) ||
+        GenerationTimer.CanReset(running: false, stopAfterCurrent: false, isExpired: false))
+        throw new Exception("PUR-001: CanReset must reject expired, stopping, or stopped state");
+
     if (p.Width != 1024 || p.Seed != -1 || p.Sampler != "euler_ancestral") throw new Exception("Defaults");
     File.Copy("generation.example.json", Path.Combine(root, "generation.json"));
     if (run.Load() != p) throw new Exception("Template");
@@ -54,6 +100,8 @@ try
     File.WriteAllText(config, """{"prompt":"synthetic-検査","negative":"exclude-test","sampler":"er_sde"}""");
     p = run.Load();
     if (p.Sampler != "er_sde") throw new Exception("Sampler from settings");
+
+    // Existing single-shot bridge checks
     string? call = null;
     var bytes = await run.Generate(p, "fixture.py", id => call = id);
     if (call != "fc-fixture0123") throw new Exception("Live call ID");
@@ -89,17 +137,92 @@ try
             !report.Contains("Requested GPU: A10") || !report.Contains("Modal Call ID: (not recorded)") || report.Contains(p.Prompt))
             throw new Exception("Copyable lookup diagnostics");
     }
-    using var cancel = new CancellationTokenSource();
-    try
+    using (var cancel = new CancellationTokenSource())
     {
-        await run.Generate(p with { Seed = 45 }, "fixture.py", _ => cancel.Cancel(), "A10", cancel.Token)
-            .WaitAsync(TimeSpan.FromSeconds(10));
-        throw new Exception("Expected cancellation");
+        try
+        {
+            await run.Generate(p with { Seed = 45 }, "fixture.py", _ => cancel.Cancel(), "A10", cancel.Token)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            throw new Exception("Expected cancellation");
+        }
+        catch (BridgeFailure e) when (e.Code == "cancel:Terminated") { }
     }
-    catch (BridgeFailure e) when (e.Code == "cancel:Terminated") { }
+
+    // SessionImageStore & SaveFileAsync checks
+    var staleDir = Path.Combine(root, "sessions", "stale-crash-session");
+    Directory.CreateDirectory(staleDir);
+    File.WriteAllBytes(Path.Combine(staleDir, "leftover.png"), bytes);
+    using (var store = new SessionImageStore(root, "active-session"))
+    {
+        SessionImageStore.CleanupStaleSessions(root);
+        if (Directory.Exists(staleDir)) throw new Exception("Stale unlocked session was not cleaned");
+        if (!Directory.Exists(store.SessionDirectory)) throw new Exception("Active locked session was deleted");
+        var dims = SessionImageStore.ReadPngDimensions(bytes);
+        if (dims != (1, 1)) throw new Exception($"Unexpected PNG dimensions: {dims}");
+        try { SessionImageStore.ReadPngDimensions("not-a-png"u8); throw new Exception("Accepted invalid PNG"); }
+        catch (InvalidDataException) { }
+        var tempPng = await store.WriteTempPngAsync(1, Guid.NewGuid(), bytes);
+        var savedFromFile = Path.Combine(root, "コピー保存.PNG");
+        await run.SaveFileAsync(tempPng, savedFromFile);
+        if (!File.ReadAllBytes(savedFromFile).SequenceEqual(bytes)) throw new Exception("SaveFileAsync copy mismatch");
+        File.WriteAllBytes(savedFromFile, new byte[bytes.Length + 3]);
+        await run.SaveFileAsync(tempPng, savedFromFile);
+        if (!File.ReadAllBytes(savedFromFile).SequenceEqual(bytes)) throw new Exception("SaveFileAsync overwrite mismatch");
+        try { await run.SaveFileAsync(tempPng, wrongExtension); throw new Exception("SaveFileAsync accepted .jpg"); }
+        catch (ArgumentException) { }
+        string liveDir = store.SessionDirectory;
+        store.Dispose();
+        if (Directory.Exists(liveDir)) throw new Exception("Disposed session directory still exists");
+    }
+
+    // Persistent BridgeWorker checks (same process reuse, apply update, errors, cancel false/true)
+    await using (var worker = new BridgeWorker(run, "fixture.py", loadedTarget))
+    {
+        string? wCall1 = null, wCall2 = null, wCall3 = null, wCallLookup = null;
+        var wBytes1 = await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 46, KeepWarmSeconds = 73 }, id => wCall1 = id);
+        if (wCall1 != "fc-worker0001" || !wBytes1.SequenceEqual(bytes)) throw new Exception("Worker call 1");
+        var wBytes2 = await worker.GenerateAsync(Guid.NewGuid(),
+            p with { Prompt = "synthetic-更新後", Sampler = "euler", Seed = 10 }, id => wCall2 = id);
+        if (wCall2 != "fc-worker0002" || !wBytes2.SequenceEqual(bytes)) throw new Exception("Worker call 2 (reuse + apply)");
+
+        try { await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 44 }, id => wCallLookup = id); throw new Exception("Expected worker lookup error"); }
+        catch (BridgeFailure e) when (e.Code == "lookup:AppNotFound") { }
+        if (wCallLookup is not null) throw new Exception("Worker lookup error emitted call ID");
+
+        try { await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 42 }); throw new Exception("Expected worker execute error"); }
+        catch (BridgeFailure e) when (e.Code == "execute:node7.OutOfMemoryError") { }
+
+        using (var c1 = new CancellationTokenSource())
+        {
+            try
+            {
+                await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 45 }, _ => c1.Cancel(), "A10",
+                    () => false, c1.Token).WaitAsync(TimeSpan.FromSeconds(10));
+                throw new Exception("Expected worker cancel (keep container)");
+            }
+            catch (BridgeFailure e) when (e.Code == "cancel:Terminated") { }
+        }
+
+        using (var c2 = new CancellationTokenSource())
+        {
+            try
+            {
+                await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 47 }, _ => c2.Cancel(), "L40S",
+                    () => true, c2.Token).WaitAsync(TimeSpan.FromSeconds(10));
+                throw new Exception("Expected worker cancel (terminate container)");
+            }
+            catch (BridgeFailure e) when (e.Code == "cancel:Terminated") { }
+        }
+
+        var wBytesAfter = await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 11 }, id => wCall3 = id);
+        if (wCall3 != "fc-worker0006" || !wBytesAfter.SequenceEqual(bytes))
+            throw new Exception($"Worker failed to reuse after errors/cancels: {wCall3}");
+    }
+
     var log = File.ReadAllText(run.LogPath);
     if (log.Contains("synthetic") || log.Contains("exclude-test") ||
-        !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123"))
+        !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123") ||
+        !log.Contains("fc-worker0001") || !log.Contains("fc-worker0006"))
         throw new Exception("Diagnostics");
     foreach (string line in File.ReadLines(run.LogPath)) using (JsonDocument.Parse(line)) { }
     Console.WriteLine("Client checks passed");

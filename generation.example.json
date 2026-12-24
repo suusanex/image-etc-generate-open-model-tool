@@ -7,5 +7,5 @@
   "steps": 30,
   "cfg": 4,
   "sampler": "euler_ancestral",
-  "keepWarmSeconds": 60
+  "keepWarmSeconds": 15
 }
