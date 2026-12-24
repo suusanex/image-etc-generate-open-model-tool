@@ -19,7 +19,7 @@ using System.Globalization;
 using System.Diagnostics;
 using Windows.ApplicationModel.DataTransfer;
 
-ReactorApp.Run<Studio>("Anima Studio", width: 880, height: 870);
+ReactorApp.Run<Studio>(new WindowSpec { Title = "Anima Studio", Width = 880, Height = 870, MinWidth = 400 });
 
 sealed class Studio : Component
 {
@@ -274,38 +274,67 @@ sealed class Studio : Component
         }
         static Element PromptBox(string label, string value, Action<string> change, double minHeight) =>
             TextBox(value, change).Header(label).AcceptsReturn(true).TextWrapping().MinHeight(minHeight)
-                .Set(box => Controls.ScrollViewer.SetHorizontalScrollBarVisibility(box, Controls.ScrollBarVisibility.Disabled));
+                .Set(box => Controls.ScrollViewer.SetHorizontalScrollBarVisibility(box, Controls.ScrollBarVisibility.Disabled))
+                .OnSizeChanged(RemeasurePrompt);
+
+        // WinUI が変更前の幅で算出した行数を使い続けないよう、配置後に再測定する。
+        static void RemeasurePrompt(object sender, Microsoft.UI.Xaml.SizeChangedEventArgs args)
+        {
+            if (args.NewSize.Width != args.PreviousSize.Width && sender is Controls.TextBox box)
+            {
+                box.DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(box) > 0 &&
+                        Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(box, 0) is Microsoft.UI.Xaml.FrameworkElement root &&
+                        root.FindName("ContentElement") is Controls.ScrollViewer { Content: Microsoft.UI.Xaml.UIElement view })
+                        view.InvalidateMeasure();
+                });
+            }
+        }
+
+        static Element WrappingRow(double spacing, params Element[] children) =>
+            FlexRow(children) with
+            {
+                Wrap = Microsoft.UI.Reactor.Layout.FlexWrap.Wrap,
+                ColumnGap = spacing,
+                RowGap = spacing
+            };
 
         return ScrollViewer(VStack(10,
             TextBlock("Anima Aesthetic 1.1"),
             PromptBox("Prompt", prompt, v => prompt = v, 96),
             PromptBox("Negative prompt", negative, v => negative = v, 72),
-            HStack(8,
+            WrappingRow(8,
                 TextBox(width, v => width = v).Header("Width").Width(95),
                 TextBox(height, v => height = v).Header("Height").Width(95),
                 TextBox(steps, v => steps = v).Header("Steps").Width(95),
                 TextBox(cfg, v => cfg = v).Header("CFG").Width(95),
                 TextBox(seed, v => seed = v).Header("Seed (-1: random)").Width(220)),
-            HStack(10,
+            WrappingRow(10,
                 ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").IsEnabled(!busy),
                 ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(320).IsEnabled(!busy),
                 TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(155).IsEnabled(!busy)),
-            HStack(12,
+            WrappingRow(12,
                 CheckBox(notify, v => { notify = v; Refresh(); }, "Notify when in background").IsEnabled(!busy),
                 CheckBox(includePreview, v => { includePreview = v; Refresh(); }, "Include image preview").IsEnabled(notify && !busy)),
-            HStack(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy && !saving && samplerIndex >= 0 && gpuIndex >= 0),
+            WrappingRow(10, Button("Generate", () => { _ = Generate(Refresh); }).IsEnabled(!busy && !saving && samplerIndex >= 0 && gpuIndex >= 0),
                 Button("Cancel", Cancel).IsEnabled(cancellation is { IsCancellationRequested: false }),
                 Button("Open Modal Dashboard", OpenDashboard),
                 Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
             TextBlock(string.Join("   ", new[] { estimate, notificationStatus, copyStatus }.Where(s => s.Length > 0))).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
             TextBlock(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
-            TextBlock(callId is null ? $"Modal app: {target.App}" : $"Modal app: {target.App} | Call ID: {callId}"),
+            TextBlock(callId is null ? $"Modal app: {target.App}" : $"Modal app: {target.App} | Call ID: {callId}").TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
             diagnostics is null ? TextBlock("") : TextBox(diagnostics).Header("Diagnostics")
-                .IsReadOnly(true).AcceptsReturn(true).Height(185),
+                .IsReadOnly(true).AcceptsReturn(true).TextWrapping().Height(185),
             preview is null ? TextBlock("") : VStack(8,
                 Button("Save PNG As…", () => { _ = Save(); }).IsEnabled(!busy && !saving),
                 TextBlock(saveStatus).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
                 Border(TextBlock("")).Background(new Microsoft.UI.Xaml.Media.ImageBrush { ImageSource = preview, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }).AutomationName("Preview").Height(420))
-        ).Padding(20));
+        ).Padding(20)) with
+        {
+            // 子要素の測定幅を表示領域に制限し、長文は縦方向に伸ばす。
+            HorizontalScrollMode = Controls.ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
+        };
     }
 }
