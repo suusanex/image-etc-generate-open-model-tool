@@ -434,6 +434,7 @@ __pycache__/
 .modal.toml
 generation.json
 settings.json
+characters.json
 *.png
 logs/
 *.jsonl

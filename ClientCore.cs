@@ -28,6 +28,54 @@ static class Samplers
     public static readonly string[] Names = [Default, "euler", "dpmpp_2m", "er_sde"];
 }
 
+record CharacterPreset(string Name = "", string Tag = "");
+
+record CharacterConfig(CharacterPreset?[]? Characters = null);
+
+static class CharacterPresets
+{
+    public const string NoneLabel = "(None)";
+    public const string DefaultWeightInput = "1";
+    public const decimal MaxWeight = 10m;
+
+    public static string[] BuildLabels(IReadOnlyList<CharacterPreset> characters) =>
+        [NoneLabel, .. characters.Select(c => c.Name)];
+
+    public static bool TryParseWeight(string? text, out decimal weight, out string error)
+    {
+        weight = 1m;
+        var trimmed = text?.Trim() ?? "";
+        if (!decimal.TryParse(trimmed,
+                NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture, out decimal parsed) ||
+            parsed <= 0m || parsed > MaxWeight)
+        {
+            error = "Character weight must be a number greater than 0 and at most 10.";
+            return false;
+        }
+        weight = parsed;
+        error = "";
+        return true;
+    }
+
+    public static string FormatWeight(decimal weight) =>
+        weight.ToString("0.############################", CultureInfo.InvariantCulture);
+
+    public static string ComposePrompt(string prompt, CharacterPreset? character, decimal weight = 1m)
+    {
+        if (character is null)
+            return prompt;
+        if (string.IsNullOrWhiteSpace(character.Tag))
+            throw new ArgumentException("Character tag is required.", nameof(character));
+        if (weight <= 0m || weight > MaxWeight)
+            throw new ArgumentOutOfRangeException(nameof(weight));
+        string prefix = weight == 1m
+            ? character.Tag
+            : $"({character.Tag}:{FormatWeight(weight)})";
+        return $"{prefix}, {prompt.TrimStart()}";
+    }
+}
+
 record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
     int Height = 1024, long Seed = -1, int Steps = 30, double Cfg = 4, string Sampler = Samplers.Default,
     int KeepWarmSeconds = 15)
@@ -46,7 +94,8 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
 
     public static bool TryParseDraft(string? prompt, string? negative, string? widthText, string? heightText,
         string? seedText, string? stepsText, string? cfgText, int samplerIndex, int keepWarmSeconds,
-        out Parameters result, out string error)
+        out Parameters result, out string error,
+        CharacterPreset? character = null, string? characterWeightText = CharacterPresets.DefaultWeightInput)
     {
         result = default!;
         if (samplerIndex < 0 || samplerIndex >= Samplers.Names.Length)
@@ -57,6 +106,12 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
         if (string.IsNullOrWhiteSpace(prompt))
         {
             error = "Prompt is required.";
+            return false;
+        }
+        decimal characterWeight = 1m;
+        if (character is not null &&
+            !CharacterPresets.TryParseWeight(characterWeightText, out characterWeight, out error))
+        {
             return false;
         }
         static bool Size(int n) => n is >= 64 and <= 2048 && n % 8 == 0;
@@ -90,7 +145,10 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
             error = "Keep warm must be an integer from 2 to 3600 seconds.";
             return false;
         }
-        var candidate = new Parameters(prompt, negative ?? "", w, h, seed, s, c,
+        string effectivePrompt = character is null
+            ? prompt
+            : CharacterPresets.ComposePrompt(prompt, character, characterWeight);
+        var candidate = new Parameters(effectivePrompt, negative ?? "", w, h, seed, s, c,
             Samplers.Names[samplerIndex], keepWarmSeconds);
         try { _ = candidate.Resolve(); }
         catch (ArgumentException)
@@ -361,6 +419,8 @@ record WorkerEvent(string Event, string RequestId, string? CallId = null, int Si
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(Parameters))]
 [JsonSerializable(typeof(ModalSettings))]
+[JsonSerializable(typeof(CharacterPreset))]
+[JsonSerializable(typeof(CharacterConfig))]
 [JsonSerializable(typeof(Entry))]
 [JsonSerializable(typeof(WorkerGenerateCommand))]
 [JsonSerializable(typeof(WorkerCancelCommand))]
@@ -394,6 +454,26 @@ class Session(string root)
         return File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllBytes(path), Wire.Default.Parameters) ?? throw new JsonException()
             : new();
+    }
+
+    public CharacterPreset[] LoadCharacters()
+    {
+        string path = Path.Combine(root, "characters.json");
+        if (!File.Exists(path))
+            return [];
+        var config = JsonSerializer.Deserialize(File.ReadAllBytes(path), Wire.Default.CharacterConfig)
+            ?? throw new JsonException("Invalid characters.json.");
+        if (config.Characters is null or { Length: 0 })
+            return [];
+        var list = new CharacterPreset[config.Characters.Length];
+        for (int i = 0; i < config.Characters.Length; i++)
+        {
+            var item = config.Characters[i];
+            if (item is null || string.IsNullOrWhiteSpace(item.Name) || string.IsNullOrWhiteSpace(item.Tag))
+                throw new JsonException("Each character entry requires non-empty name and tag.");
+            list[i] = new CharacterPreset(item.Name.Trim(), item.Tag.Trim());
+        }
+        return list;
     }
 
     string GpuPath => Path.Combine(root, "gpu.txt");
