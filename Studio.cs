@@ -809,10 +809,21 @@ sealed class Studio : Component
             Refresh();
         }
 
-        static Element PromptBox(string label, string value, Action<string> change, double minHeight) =>
-            TextBox(value, change).Header(label).AcceptsReturn(true).TextWrapping().MinHeight(minHeight)
-                .Set(box => Controls.ScrollViewer.SetHorizontalScrollBarVisibility(box, Controls.ScrollBarVisibility.Disabled))
+        static Element PromptBox(string label, string value, Action<string> change, double minHeight, double maxHeight) =>
+            TextBox(value, change).Header(label).AcceptsReturn(true).TextWrapping().MinHeight(minHeight).MaxHeight(maxHeight)
+                .Set(box =>
+                {
+                    Controls.ScrollViewer.SetHorizontalScrollBarVisibility(box, Controls.ScrollBarVisibility.Disabled);
+                    Controls.ScrollViewer.SetVerticalScrollBarVisibility(box, Controls.ScrollBarVisibility.Auto);
+                })
                 .OnSizeChanged(RemeasurePrompt);
+
+        static Element VerticalScroller(Element content) =>
+            ScrollViewer(content) with
+            {
+                HorizontalScrollMode = Controls.ScrollMode.Disabled,
+                HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
+            };
 
         // WinUI が変更前の幅で算出した行数を使い続けないよう、配置後に再測定する。
         static void RemeasurePrompt(object sender, Microsoft.UI.Xaml.SizeChangedEventArgs args)
@@ -839,48 +850,103 @@ sealed class Studio : Component
         var feedbackLine = string.Join("   ", new[] { estimate, notificationStatus, copyStatus }.Where(s => s.Length > 0));
         bool canResetTimer = GenerationTimer.CanReset(running, stopAfterCurrent, countdownClock.IsExpired);
 
-        Element leftPane = VStack(10,
+        string targetSummary = callId is null
+            ? $"Modal app: {target.App}"
+            : $"Modal app: {target.App} | Call ID: {callId}";
+
+        Element statusLine = Grid(
+            columns: [GridSize.Star(), GridSize.Auto],
+            rows: [GridSize.Auto],
+            BodyStrong(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap).Grid(row: 0, column: 0),
+            Caption(targetSummary).Foreground(Theme.SecondaryText)
+                .TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
+                .MaxWidth(twoColumn ? 420 : 196)
+                .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center)
+                .Margin(12, 0, 0, 0)
+                .Grid(row: 0, column: 1));
+
+        Element controlBar = Border(
+            VStack(8,
+                StudioUi.WrappingRow(8,
+                    Button("Start", () => StartContinuous(Refresh)).AccentButton()
+                        .IsEnabled(!running && samplerIndex >= 0 && gpuIndex >= 0)
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    Button("Apply to Next", () => ApplyDraft(Refresh))
+                        .IsEnabled(running && unappliedNow)
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    HStack(8,
+                        Caption("Time limit [min or MM:SS]").VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                        TextBox(timeLimit, v => timeLimit = v)
+                            .AutomationName("Time limit [min or MM:SS]")
+                            .Width(76)
+                            .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center))
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    VStack(0,
+                        Caption("Remaining").Foreground(Theme.SecondaryText),
+                        TextBlock(remainingDisplay).FontSize(16).SemiBold())
+                        .Padding(4, 0)
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    Button("Reset Timer", () => ResetTimer(Refresh))
+                        .IsEnabled(canResetTimer)
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    Button("Stop after current", () => StopAfterCurrent(Refresh))
+                        .IsEnabled(running && !stopAfterCurrent)
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    Button("Cancel now", () => CancelNow(Refresh))
+                        .IsEnabled(running)
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
+                    CheckBox(terminateOnCancel, v => { terminateOnCancel = v; Refresh(); }, "Terminate container on cancel")
+                        .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center)),
+                VStack(4,
+                    statusLine,
+                    Caption(activeSummary)
+                        .Foreground(unappliedNow ? Theme.SystemCaution : Theme.SecondaryText)
+                        .TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
+                    applyNotice.Length > 0
+                        ? Caption(applyNotice)
+                            .Foreground(applyNotice.StartsWith("Apply failed", StringComparison.Ordinal) ? Theme.SystemCritical : Theme.SecondaryText)
+                            .TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
+                        : null,
+                    timerNotice.Length > 0
+                        ? Caption(timerNotice).Foreground(Theme.SystemCritical).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
+                        : null,
+                    feedbackLine.Length > 0
+                        ? Caption(feedbackLine).Foreground(Theme.SecondaryText).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
+                        : null))
+        )
+        .AutomationName("Control Bar")
+        .Background(Theme.LayerFill)
+        .BorderBrush(Theme.DividerStroke)
+        .BorderThickness(bottom: 1)
+        .Padding(twoColumn ? 20 : 12, 8);
+
+        Element editPane = VStack(12,
             SubHeading("Anima Aesthetic 1.1"),
             StudioUi.WrappingRow(8,
                 ComboBox(characterLabels, characterIndex, SelectCharacter).Header("Character").Width(280),
                 TextBox(characterWeight, v => UpdateDraft(() => characterWeight = v))
-                    .Header("Character weight").Width(130).IsEnabled(SelectedCharacter is not null)),
-            PromptBox("Prompt", prompt, v => UpdateDraft(() => prompt = v), 96),
-            PromptBox("Negative prompt", negative, v => UpdateDraft(() => negative = v), 72),
+                    .Header("Character weight").Width(132).IsEnabled(SelectedCharacter is not null)),
+            PromptBox("Prompt", prompt, v => UpdateDraft(() => prompt = v), 96, 260),
+            PromptBox("Negative prompt", negative, v => UpdateDraft(() => negative = v), 72, 200),
             StudioUi.WrappingRow(8,
                 TextBox(width, v => UpdateDraft(() => width = v)).Header("Width").Width(92),
                 TextBox(height, v => UpdateDraft(() => height = v)).Header("Height").Width(92),
                 TextBox(steps, v => UpdateDraft(() => steps = v)).Header("Steps").Width(92),
-                TextBox(cfg, v => UpdateDraft(() => cfg = v)).Header("CFG").Width(92),
-                TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180)),
+                TextBox(cfg, v => UpdateDraft(() => cfg = v)).Header("CFG").Width(92)),
             StudioUi.WrappingRow(8,
-                ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler"),
-                Button("Apply to Next", () => ApplyDraft(Refresh)).IsEnabled(running && unappliedNow).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom)),
-            Caption(activeSummary).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
-            applyNotice.Length > 0 ? TextBlock(applyNotice).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null,
-            StudioUi.WrappingRow(10,
+                TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180),
+                ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").MinWidth(180)),
+            Border(Empty()).Height(1).Background(Theme.DividerStroke).Margin(0, 4),
+            BodyStrong("Session & Diagnostics"),
+            StudioUi.WrappingRow(12,
                 ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(280).IsEnabled(!running),
-                TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(150).IsEnabled(!running)),
+                TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(144).IsEnabled(!running)),
             StudioUi.WrappingRow(12,
                 CheckBox(notify, v => { _ = SetNotifyAsync(v, Refresh); }, "Notify when in background"),
                 CheckBox(includePreview, v => { includePreview = v; Refresh(); }, "Include image preview").IsEnabled(notify)),
-            Card(VStack(8,
-                StudioUi.WrappingRow(10,
-                    TextBox(timeLimit, v => timeLimit = v).Header("Time limit [min or MM:SS]").Width(175),
-                    VStack(2, Caption("Remaining"), SubHeading(remainingDisplay)).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
-                    Button("Start", () => StartContinuous(Refresh)).IsEnabled(!running && samplerIndex >= 0 && gpuIndex >= 0).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom),
-                    Button("Reset Timer", () => ResetTimer(Refresh)).IsEnabled(canResetTimer).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom),
-                    Button("Stop after current", () => StopAfterCurrent(Refresh)).IsEnabled(running && !stopAfterCurrent).VAlign(Microsoft.UI.Xaml.VerticalAlignment.Bottom)),
-                timerNotice.Length > 0 ? TextBlock(timerNotice).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null,
-                StudioUi.WrappingRow(10,
-                    Button("Cancel now", () => CancelNow(Refresh)).IsEnabled(running),
-                    CheckBox(terminateOnCancel, v => { terminateOnCancel = v; Refresh(); }, "Terminate container on cancel")))),
-            StudioUi.WrappingRow(10,
+            StudioUi.WrappingRow(12,
                 Button("Open Modal Dashboard", OpenDashboard),
                 Button("Copy Diagnostics", CopyDiagnostics).IsEnabled(diagnostics is not null)),
-            feedbackLine.Length > 0 ? TextBlock(feedbackLine).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap) : null,
-            TextBlock(status).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
-            TextBlock(callId is null ? $"Modal app: {target.App}" : $"Modal app: {target.App} | Call ID: {callId}").TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap),
             diagnostics is null ? null : TextBox(diagnostics).Header("Diagnostics")
                 .IsReadOnly(true).AcceptsReturn(true).TextWrapping().Height(180)
         ).Padding(20);
@@ -924,23 +990,19 @@ sealed class Studio : Component
         {
             return Grid(
                 columns: [GridSize.Px(500), GridSize.Star()],
-                rows: [GridSize.Star()],
-                (ScrollViewer(leftPane) with
-                {
-                    HorizontalScrollMode = Controls.ScrollMode.Disabled,
-                    HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
-                }).Grid(row: 0, column: 0),
-                (ScrollViewer(rightPane) with
-                {
-                    HorizontalScrollMode = Controls.ScrollMode.Disabled,
-                    HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
-                }).Grid(row: 0, column: 1));
+                rows: [GridSize.Auto, GridSize.Star()],
+                controlBar.Grid(row: 0, column: 0, columnSpan: 2),
+                Border(VerticalScroller(editPane))
+                    .BorderBrush(Theme.DividerStroke)
+                    .BorderThickness(right: 1)
+                    .Grid(row: 1, column: 0),
+                VerticalScroller(rightPane).Grid(row: 1, column: 1));
         }
 
-        return ScrollViewer(VStack(16, leftPane, rightPane)) with
-        {
-            HorizontalScrollMode = Controls.ScrollMode.Disabled,
-            HorizontalScrollBarVisibility = Controls.ScrollBarVisibility.Disabled
-        };
+        return Grid(
+            columns: [GridSize.Star()],
+            rows: [GridSize.Auto, GridSize.Star()],
+            controlBar.Grid(row: 0, column: 0),
+            VerticalScroller(VStack(16, editPane, rightPane)).Grid(row: 1, column: 0));
     }
 }
