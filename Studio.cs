@@ -780,6 +780,7 @@ sealed class Studio : Component
         {
             if (index < 0 || index >= characterLabels.Length || index == characterIndex) return;
             characterIndex = index;
+            if (index == 0) characterWeight = CharacterPresets.DefaultWeightInput;
             if (running) lastUnappliedState = HasUnappliedChanges();
             Refresh();
         }
