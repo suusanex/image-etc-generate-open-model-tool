@@ -43,7 +43,19 @@ dotnet run --file Checks.cs
 
 `dotnet run --file Studio.cs` で起動。任意で `generation.example.json` を
 `%LOCALAPPDATA%\AnimaStudio\generation.json` にコピー（親フォルダーがなければ作成）すると起動時に読み込む。
-正プロンプトは必須。幅・高さは64〜2048の8の倍数、Steps は1〜100、CFG は0〜100（小数点はピリオド）。
+正プロンプトは必須。任意で `characters.example.json` を `%LOCALAPPDATA%\AnimaStudio\characters.json` にコピーして編集すると、
+起動時にキャラ一覧を読み込んで **Character** コンボボックスに表示する（個人用リストは `.gitignore` 対象のローカル専用ファイルに置く）。
+JSON 形式は `{"characters":[{"name":"表示名","tag":"タグ"}]}`。ComfyUI 標準の `CLIPTextEncode` は `()` を強調構文として解釈するため、
+タグ自体に含まれる括弧は JSON 上で `\\(` / `\\)` のようにエスケープ済みで記述する（例：`"sample_character \\(series\\)"`）。
+**Character** で 1 キャラを選ぶと、クライアント側で `{tag}, {prompt}` の形式で Positive プロンプトの先頭に合成して送信する
+（`server.py` の変更や再デプロイは不要）。**Character weight** は `1`（既定、`1.0` 等の等価表現を含む）なら強調括弧無し、
+`0` より大きく `10` 以下（小数点はピリオド）の `1` 以外の値なら `({tag}:{weight})` として先頭合成する。
+`(None)` 選択時は倍率欄を無効化し、入力した Positive プロンプトのみをそのまま送信する。
+キャラ選択の有無にかかわらず、Positive プロンプト欄は必須。
+キャラ設定も起動時のみ読み込み画面からは書き戻さないため、編集後は再起動で反映する（再ビルド不要）。
+`characters.json` が未配置・空の場合は `(None)` のみで起動し、形式不正時はエラーを `Diagnostics` とログに記録したうえで
+`(None)` にフォールバックし、キャラ未選択での通常生成は継続できる。
+幅・高さは64〜2048の8の倍数、Steps は1〜100、CFG は0〜100（小数点はピリオド）。
 Seed は -1 で毎回ランダム、固定するなら表示された非負整数を入力する。
 サンプラーは **Sampler** で選ぶ。起動時の選択は `generation.json` の `"sampler": "euler_ancestral"` で設定でき、
 未指定なら `euler_ancestral`。ほかに `euler`、`dpmpp_2m`、従来の `er_sde` を選べる。
@@ -78,7 +90,7 @@ Default 以外は [Cls.with_options](https://modal.com/docs/reference/modal.Cls#
 - **Start**: ドラフト設定・GPU・Keep warm・上限時間を検証し、1枚完了ごとに自動で次を投入する連続生成を開始する（Seed が `-1` の場合は毎枚再抽選）。
   連続生成中は常駐ワーカー（`bridge.py --worker`）で `Cls.from_name` / `hydrate()` / `with_options()` をキャッシュ再利用し、サーバー側の ComfyUI ポーリング間隔も短縮して（起動待機 0.2秒・履歴待機 0.1秒）生成間の待機ロスを抑える。
   エラー発生時は自動再送せずその場で連続投入を停止する（生成済み画像一覧と開いているプレビューは保持）。
-- **ドラフト編集と Apply to Next**: 連続生成中もプロンプト・Negative prompt・Width/Height・Steps・CFG・Seed・Sampler は編集できる。
+- **ドラフト編集と Apply to Next**: 連続生成中も Character・Character weight・プロンプト・Negative prompt・Width/Height・Steps・CFG・Seed・Sampler は編集できる。
   編集途中の内容は送信されず、**Apply to Next** を押して検証が通った時点から次の画像生成開始に反映される（実行中の1枚は中断しない）。
   適用失敗時はエラーを表示し、直前の有効設定と連続生成を維持する。ボタン下に未適用編集の有無と次回使用設定の要約を表示する。
 - **上限時間タイマー（Time limit [min or MM:SS]）**: 整数分（1〜120、既定 `5` = `05:00`）または `MM:SS`（`00:10`〜`120:00`）を1つの入力欄で指定する。上限枚数や概算コスト表示は設けない。

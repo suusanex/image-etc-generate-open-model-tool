@@ -54,6 +54,85 @@ try
         Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "20", "4", 0, 1, out _, out _))
         throw new Exception("Accepted invalid draft");
 
+    // Character presets loading, weight parsing, and prefix prompt composition
+    if (run.LoadCharacters().Length != 0) throw new Exception("Missing characters.json");
+    if (!CharacterPresets.BuildLabels([]).SequenceEqual(["(None)"])) throw new Exception("Empty character labels");
+    string charactersPath = Path.Combine(root, "characters.json");
+    File.Copy("characters.example.json", charactersPath);
+    var exampleChars = run.LoadCharacters();
+    if (exampleChars.Length != 1 ||
+        exampleChars[0] != new CharacterPreset("Sample Character (Series)", @"sample_character \(series\)"))
+        throw new Exception("Characters template");
+    if (!CharacterPresets.BuildLabels(exampleChars).SequenceEqual(["(None)", "Sample Character (Series)"]))
+        throw new Exception("Character labels");
+    File.WriteAllText(charactersPath, "{}");
+    if (run.LoadCharacters().Length != 0) throw new Exception("Empty object characters.json");
+    File.WriteAllText(charactersPath, """{"characters":[]}""");
+    if (run.LoadCharacters().Length != 0) throw new Exception("Empty array characters.json");
+    File.WriteAllText(charactersPath,
+        """{"version":1,"defaultSort":"manual","characters":[{"id":"char-1","group":"Series A","sortOrder":10,"name":" Test Char (A) ","tag":" test_char \\(a\\) "}]}""");
+    var loadedChars = run.LoadCharacters();
+    if (loadedChars.Length != 1 ||
+        loadedChars[0] != new CharacterPreset("Test Char (A)", @"test_char \(a\)"))
+        throw new Exception("Future-extensible characters.json");
+    foreach (var badChars in new[]
+    {
+        "null",
+        "[]",
+        "{invalid",
+        """{"characters":[null]}""",
+        """{"characters":[{"name":"","tag":"x"}]}""",
+        """{"characters":[{"name":"x","tag":"   "}]}"""
+    })
+    {
+        File.WriteAllText(charactersPath, badChars);
+        try { run.LoadCharacters(); throw new Exception($"Accepted invalid characters.json: {badChars}"); }
+        catch (JsonException) { }
+    }
+    var charA = loadedChars[0];
+    foreach (var neutralWeight in new[] { "1", "1.0", "1.00" })
+    {
+        if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 0, 15,
+                out var cDraft, out var cErr, charA, neutralWeight) ||
+            cErr.Length != 0 ||
+            cDraft.Prompt != @"test_char \(a\), synthetic-検査")
+            throw new Exception($"Neutral weight '{neutralWeight}' failed: {cErr} / {cDraft?.Prompt}");
+    }
+    foreach (var (weightInput, expected) in new[]
+    {
+        ("1.2", @"(test_char \(a\):1.2), synthetic-検査"),
+        ("1.20", @"(test_char \(a\):1.2), synthetic-検査"),
+        ("0.85", @"(test_char \(a\):0.85), synthetic-検査"),
+        ("10", @"(test_char \(a\):10), synthetic-検査")
+    })
+    {
+        if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 0, 15,
+                out var wDraft, out var wErr, charA, weightInput) ||
+            wErr.Length != 0 ||
+            wDraft.Prompt != expected)
+            throw new Exception($"Weight '{weightInput}' failed: {wErr} / {wDraft?.Prompt}");
+    }
+    if (!Parameters.TryParseDraft("  synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 0, 15,
+            out var trimmedDraft, out _, charA, "1") ||
+        trimmedDraft.Prompt != @"test_char \(a\), synthetic-検査")
+        throw new Exception($"Leading whitespace trim failed: {trimmedDraft?.Prompt}");
+    foreach (var emptyPrompt in new[] { "", "   " })
+    {
+        if (Parameters.TryParseDraft(emptyPrompt, "", "1024", "1024", "-1", "20", "4", 0, 15,
+                out _, out var reqErr, charA, "1.2") || reqErr != "Prompt is required.")
+            throw new Exception($"Character selection must still require positive prompt: '{emptyPrompt}' / '{reqErr}'");
+    }
+    foreach (var badWeight in new[] { "", "   ", "0", "-1", "10.01", "1,2", "NaN", "1e2", "abc" })
+    {
+        if (Parameters.TryParseDraft("synthetic-検査", "", "1024", "1024", "-1", "20", "4", 0, 15,
+                out _, out _, charA, badWeight))
+            throw new Exception($"Accepted invalid character weight: '{badWeight}'");
+    }
+    if (!Parameters.TryParseDraft("synthetic-検査", "", "1024", "1024", "-1", "20", "4", 0, 15,
+            out var noneDraft, out var noneErr, null, "abc") ||
+        noneErr.Length != 0 || noneDraft.Prompt != "synthetic-検査")
+        throw new Exception($"Unselected character should ignore weight field: {noneErr} / {noneDraft?.Prompt}");
+
     // Timer parsing, countdown reset, and PUR-001 post-expiry lockout
     if (!GenerationTimer.TryParseLimit("5", out int lim5, out _) || lim5 != 300 ||
         GenerationTimer.FormatRemaining(lim5) != "05:00" ||
@@ -236,6 +315,7 @@ try
 
     var log = File.ReadAllText(run.LogPath);
     if (log.Contains("synthetic") || log.Contains("exclude-test") ||
+        log.Contains("test_char") || log.Contains("Test Char") ||
         !log.Contains("execute:node7.OutOfMemoryError") || !log.Contains("fc-fixture0123") ||
         !log.Contains("fc-worker0001") || !log.Contains("fc-worker0006"))
         throw new Exception("Diagnostics");

@@ -177,6 +177,8 @@ sealed class Studio : Component
     readonly BridgeWorker worker;
     readonly CountdownClock countdownClock = new();
     readonly List<GeneratedImage> images = [];
+    readonly IReadOnlyList<CharacterPreset> characters;
+    readonly string[] characterLabels;
 
     string keepWarm;
     bool notify = true, includePreview = true;
@@ -185,6 +187,8 @@ sealed class Studio : Component
     Microsoft.UI.Dispatching.DispatcherQueueTimer? keepWarmTimer;
     Microsoft.UI.Dispatching.DispatcherQueueTimer? countdownTimer;
 
+    int characterIndex;
+    string characterWeight = CharacterPresets.DefaultWeightInput;
     string prompt, negative, width, height, seed, steps, cfg;
     int samplerIndex;
     int gpuIndex;
@@ -250,6 +254,9 @@ sealed class Studio : Component
         cfg = p.Cfg.ToString(CultureInfo.InvariantCulture);
         samplerIndex = Array.IndexOf(Samplers.Names, p.Sampler);
         if (samplerIndex < 0) status = "Unsupported sampler in generation.json. Select a sampler.";
+        try { characters = run.LoadCharacters(); }
+        catch (Exception e) { characters = []; Fail("characters", e); }
+        characterLabels = CharacterPresets.BuildLabels(characters);
         try
         {
             gpuIndex = run.LoadGpu();
@@ -260,8 +267,14 @@ sealed class Studio : Component
             remainingDisplay = GenerationTimer.FormatRemaining(secs);
     }
 
+    CharacterPreset? SelectedCharacter =>
+        characterIndex > 0 && characterIndex <= characters.Count ? characters[characterIndex - 1] : null;
+
     string CurrentDraftKey() =>
-        string.Join("\u001f", prompt, negative, width.Trim(), height.Trim(), steps.Trim(), cfg.Trim(), seed.Trim(),
+        string.Join("\u001f",
+            characterIndex.ToString(CultureInfo.InvariantCulture),
+            SelectedCharacter is null ? "" : characterWeight.Trim(),
+            prompt, negative, width.Trim(), height.Trim(), steps.Trim(), cfg.Trim(), seed.Trim(),
             samplerIndex >= 0 && samplerIndex < Samplers.Names.Length ? Samplers.Names[samplerIndex] : "?");
 
     bool HasUnappliedChanges() =>
@@ -395,7 +408,8 @@ sealed class Studio : Component
     {
         if (!running || appliedDraft is null) return;
         if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, steps, cfg,
-                samplerIndex, appliedDraft.KeepWarmSeconds, out var updated, out string err))
+                samplerIndex, appliedDraft.KeepWarmSeconds, out var updated, out string err,
+                SelectedCharacter, characterWeight))
         {
             applyNotice = $"Apply failed: {err} (keeping previous active settings)";
             refresh();
@@ -425,7 +439,8 @@ sealed class Studio : Component
             return;
         }
         if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, steps, cfg,
-                samplerIndex, keepWarmSeconds, out var initialDraft, out string paramError))
+                samplerIndex, keepWarmSeconds, out var initialDraft, out string paramError,
+                SelectedCharacter, characterWeight))
         {
             status = paramError;
             refresh();
@@ -761,6 +776,14 @@ sealed class Studio : Component
             Refresh();
         }
 
+        void SelectCharacter(int index)
+        {
+            if (index < 0 || index >= characterLabels.Length || index == characterIndex) return;
+            characterIndex = index;
+            if (running) lastUnappliedState = HasUnappliedChanges();
+            Refresh();
+        }
+
         void OpenDashboard()
         {
             try { Process.Start(new ProcessStartInfo(target.Dashboard.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
@@ -817,6 +840,10 @@ sealed class Studio : Component
 
         Element leftPane = VStack(10,
             SubHeading("Anima Aesthetic 1.1"),
+            StudioUi.WrappingRow(8,
+                ComboBox(characterLabels, characterIndex, SelectCharacter).Header("Character").Width(280),
+                TextBox(characterWeight, v => UpdateDraft(() => characterWeight = v))
+                    .Header("Character weight").Width(130).IsEnabled(SelectedCharacter is not null)),
             PromptBox("Prompt", prompt, v => UpdateDraft(() => prompt = v), 96),
             PromptBox("Negative prompt", negative, v => UpdateDraft(() => negative = v), 72),
             StudioUi.WrappingRow(8,
