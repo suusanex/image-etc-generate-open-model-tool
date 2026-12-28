@@ -108,6 +108,8 @@ Default 以外は [Cls.with_options](https://modal.com/docs/reference/modal.Cls#
 - 一覧のサムネイルまたは **Open Preview** をクリックすると、画像ごとにモードレスの別ウィンドウが開く（同じ画像を再選択すると既存ウィンドウを復元・前面化）。複数画像を並べて見比べられる。
 - フル解像度画像は開いているプレビューウィンドウ分だけ一時ファイルから読み込み、ウィンドウを閉じると解放する。
 - **Save PNG As…** は各プレビューウィンドウ内に配置し、メイン画面の連続生成中でも実行できる（保存ダイアログの親は各プレビューウィンドウ自身）。
+  保存する PNG には NovelAI と同様のテキストメタデータ（`Title`、`Description`、`Software`、`Source`、`Generation time`、JSON 形式の `Comment`：`prompt` / `uc` / `steps` / `width` / `height` / `scale` / `seed` / `sampler` / `scheduler`）をクライアント側で埋め込む（`server.py` の再デプロイは不要）。
+  純粋な ASCII は `tEXt` チャンク、非 ASCII を含む場合は文字化けを防ぐため非圧縮 UTF-8 の `iTXt` チャンクとして書き出す。一時ファイルと通知プレビューには含めない。
 - セッション一時フォルダーは `.lock` ファイルで保護し、メインウィンドウ通常終了時に削除する。異常終了で残ったロック解除済みフォルダーは次回起動時に掃除する。
 
 **Open Modal Dashboard** は生成中も利用できる。Modal が受理すると画面に Call ID が表示される。

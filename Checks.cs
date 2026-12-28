@@ -249,6 +249,104 @@ try
         if (!File.ReadAllBytes(savedFromFile).SequenceEqual(bytes)) throw new Exception("SaveFileAsync overwrite mismatch");
         try { await run.SaveFileAsync(tempPng, wrongExtension); throw new Exception("SaveFileAsync accepted .jpg"); }
         catch (ArgumentException) { }
+
+        // PNG metadata embedding checks (NovelAI-style tEXt/iTXt chunks + CRC32 + Comment JSON)
+        static Dictionary<string, (string Type, string Value)> ReadTextChunks(byte[] pngBytes)
+        {
+            static uint Crc32(ReadOnlySpan<byte> chunkType, ReadOnlySpan<byte> chunkData)
+            {
+                uint crc = 0xFFFFFFFFu;
+                foreach (byte b in chunkType.ToArray().Concat(chunkData.ToArray()))
+                {
+                    crc ^= b;
+                    for (int k = 0; k < 8; k++)
+                        crc = (crc & 1) != 0 ? 0xEDB88320u ^ (crc >> 1) : crc >> 1;
+                }
+                return ~crc;
+            }
+            var result = new Dictionary<string, (string Type, string Value)>();
+            int off = 8;
+            bool sawIhdr = false, sawIend = false;
+            while (off < pngBytes.Length)
+            {
+                int len = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(pngBytes.AsSpan(off, 4));
+                var typeSpan = pngBytes.AsSpan(off + 4, 4);
+                string type = System.Text.Encoding.ASCII.GetString(typeSpan);
+                var dataSpan = pngBytes.AsSpan(off + 8, len);
+                uint expectedCrc = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(pngBytes.AsSpan(off + 8 + len, 4));
+                if (Crc32(typeSpan, dataSpan) != expectedCrc)
+                    throw new Exception($"CRC32 mismatch in chunk {type}");
+                if (type == "IHDR") sawIhdr = true;
+                else if (type == "IEND") sawIend = true;
+                else if (type == "tEXt")
+                {
+                    int nul = dataSpan.IndexOf((byte)0);
+                    string key = System.Text.Encoding.ASCII.GetString(dataSpan[..nul]);
+                    string val = System.Text.Encoding.ASCII.GetString(dataSpan[(nul + 1)..]);
+                    result[key] = (type, val);
+                }
+                else if (type == "iTXt")
+                {
+                    int nul1 = dataSpan.IndexOf((byte)0);
+                    string key = System.Text.Encoding.ASCII.GetString(dataSpan[..nul1]);
+                    if (dataSpan[nul1 + 1] != 0 || dataSpan[nul1 + 2] != 0)
+                        throw new Exception("Expected uncompressed iTXt chunk");
+                    int nul2 = nul1 + 3 + dataSpan[(nul1 + 3)..].IndexOf((byte)0);
+                    int nul3 = nul2 + 1 + dataSpan[(nul2 + 1)..].IndexOf((byte)0);
+                    string val = System.Text.Encoding.UTF8.GetString(dataSpan[(nul3 + 1)..]);
+                    result[key] = (type, val);
+                }
+                off += 12 + len;
+            }
+            if (!sawIhdr || !sawIend || off != pngBytes.Length)
+                throw new Exception("Malformed PNG chunk framing");
+            return result;
+        }
+
+        var asciiParams = new Parameters("{super quality}+, {ultra-detailed}+, sample_tag", "lowres, worst quality", 832, 1216, 1807047695, 28, 5.5, "euler_ancestral", 15);
+        var savedWithMeta = Path.Combine(root, "with-meta.png");
+        await run.SaveFileAsync(tempPng, savedWithMeta, Guid.NewGuid(), asciiParams, 12.3456);
+        var metaBytes = File.ReadAllBytes(savedWithMeta);
+        if (SessionImageStore.ReadPngDimensions(metaBytes) != (1, 1)) throw new Exception("Metadata broke PNG dimensions");
+        var metaChunks = ReadTextChunks(metaBytes);
+        if (metaChunks["Title"] != ("tEXt", "Anima Studio generated image") ||
+            metaChunks["Description"] != ("tEXt", asciiParams.Prompt) ||
+            metaChunks["Software"] != ("tEXt", "Anima Studio") ||
+            metaChunks["Source"] != ("tEXt", "Anima Aesthetic 1.1") ||
+            metaChunks["Generation time"] != ("tEXt", "12.346") ||
+            metaChunks["Comment"].Type != "tEXt")
+            throw new Exception("Unexpected ASCII PNG metadata chunks");
+        if (metaChunks["Comment"].Value.Contains(@"\u002B"))
+            throw new Exception("Plus sign should not be escaped in Comment JSON");
+        using (var commentDoc = JsonDocument.Parse(metaChunks["Comment"].Value))
+        {
+            var r = commentDoc.RootElement;
+            if (r.GetProperty("prompt").GetString() != asciiParams.Prompt ||
+                r.GetProperty("uc").GetString() != asciiParams.Negative ||
+                r.GetProperty("steps").GetInt32() != 28 ||
+                r.GetProperty("width").GetInt32() != 832 ||
+                r.GetProperty("height").GetInt32() != 1216 ||
+                r.GetProperty("scale").GetDouble() != 5.5 ||
+                r.GetProperty("seed").GetInt64() != 1807047695 ||
+                r.GetProperty("sampler").GetString() != "euler_ancestral" ||
+                r.GetProperty("scheduler").GetString() != "simple")
+                throw new Exception("Unexpected Comment JSON values");
+        }
+
+        // Non-ASCII prompt uses uncompressed UTF-8 iTXt without mojibake
+        var utf8Params = asciiParams with { Prompt = "テスト画像, {super quality}+" };
+        var utf8Chunks = ReadTextChunks(PngMetadata.Embed(bytes, utf8Params, null));
+        if (utf8Chunks.ContainsKey("Generation time"))
+            throw new Exception("Generation time should be omitted when null");
+        if (utf8Chunks["Description"] != ("iTXt", utf8Params.Prompt) ||
+            utf8Chunks["Comment"].Type != "iTXt")
+            throw new Exception("Non-ASCII prompt should use iTXt chunks");
+        using (var commentDoc = JsonDocument.Parse(utf8Chunks["Comment"].Value))
+        {
+            if (commentDoc.RootElement.GetProperty("prompt").GetString() != utf8Params.Prompt)
+                throw new Exception("UTF-8 Comment JSON round-trip mismatch");
+        }
+
         string liveDir = store.SessionDirectory;
         store.Dispose();
         if (Directory.Exists(liveDir)) throw new Exception("Disposed session directory still exists");

@@ -120,7 +120,7 @@ sealed class PreviewWindow : Component
                 picker.FileTypeChoices.Add("PNG", new List<string> { ".png" });
                 var result = await picker.PickSaveFileAsync();
                 if (result is null) return;
-                await session.SaveFileAsync(item.TempPath, result.Path, item.RequestId);
+                await session.SaveFileAsync(item.TempPath, result.Path, item.RequestId, item.Parameters, item.ElapsedSeconds);
                 saveStatus = $"Saved: {result.Path}";
             }
             catch (Exception e)

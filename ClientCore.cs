@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -263,6 +264,119 @@ sealed class CountdownClock
 
     public int RemainingSeconds => GenerationFeedback.Remaining(LimitSeconds, elapsedSource() - origin);
     public bool IsExpired => LimitSeconds > 0 && RemainingSeconds <= 0;
+}
+
+static class PngMetadata
+{
+    const int IhdrEndOffset = 8 + 4 + 4 + 13 + 4; // signature(8) + len(4) + "IHDR"(4) + data(13) + crc(4)
+    static readonly uint[] CrcTable = BuildCrcTable();
+
+    static uint[] BuildCrcTable()
+    {
+        var table = new uint[256];
+        for (uint n = 0; n < 256; n++)
+        {
+            uint c = n;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[n] = c;
+        }
+        return table;
+    }
+
+    static uint ComputeCrc32(ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    {
+        uint crc = 0xFFFFFFFFu;
+        foreach (byte b in type)
+            crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        foreach (byte b in data)
+            crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        return ~crc;
+    }
+
+    static void WriteChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    {
+        Span<byte> lenBytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(lenBytes, (uint)data.Length);
+        output.Write(lenBytes);
+        output.Write(type);
+        output.Write(data);
+        Span<byte> crcBytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(crcBytes, ComputeCrc32(type, data));
+        output.Write(crcBytes);
+    }
+
+    static void WriteTextEntry(Stream output, string keyword, string value)
+    {
+        if (keyword.Length is 0 or > 79 || keyword.Any(c => c is < ' ' or > '~'))
+            throw new ArgumentException("Invalid PNG text keyword.", nameof(keyword));
+        if (value.Contains('\0'))
+            throw new ArgumentException("PNG text metadata cannot contain NUL characters.", nameof(value));
+
+        byte[] keyBytes = Encoding.ASCII.GetBytes(keyword);
+        bool isAscii = value.All(c => c <= 0x7F);
+        if (isAscii)
+        {
+            byte[] valBytes = Encoding.ASCII.GetBytes(value);
+            byte[] data = new byte[keyBytes.Length + 1 + valBytes.Length];
+            keyBytes.CopyTo(data, 0);
+            valBytes.CopyTo(data, keyBytes.Length + 1);
+            WriteChunk(output, "tEXt"u8, data);
+        }
+        else
+        {
+            // 非 ASCII 文字（日本語など）は文字化けを避けるため、PNG 標準の UTF-8 iTXt（非圧縮）で書き出す。
+            byte[] valBytes = Encoding.UTF8.GetBytes(value);
+            byte[] data = new byte[keyBytes.Length + 5 + valBytes.Length];
+            keyBytes.CopyTo(data, 0);
+            // keyword + \0 + compFlag(0) + compMethod(0) + lang("") + \0 + translatedKeyword("") + \0 + text
+            valBytes.CopyTo(data, keyBytes.Length + 5);
+            WriteChunk(output, "iTXt"u8, data);
+        }
+    }
+
+    public static string BuildCommentJson(Parameters parameters)
+    {
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        }))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("prompt", parameters.Prompt);
+            writer.WriteString("uc", parameters.Negative ?? "");
+            writer.WriteNumber("steps", parameters.Steps);
+            writer.WriteNumber("width", parameters.Width);
+            writer.WriteNumber("height", parameters.Height);
+            writer.WriteNumber("scale", parameters.Cfg);
+            writer.WriteNumber("seed", parameters.Seed);
+            writer.WriteString("sampler", parameters.Sampler);
+            writer.WriteString("scheduler", "simple");
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+
+    public static byte[] Embed(byte[] png, Parameters parameters, double? generationSeconds = null)
+    {
+        _ = SessionImageStore.ReadPngDimensions(png);
+        int ihdrLen = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(8, 4));
+        if (ihdrLen != 13 || png.Length < IhdrEndOffset)
+            throw new InvalidDataException("Invalid PNG IHDR chunk.");
+
+        using var output = new MemoryStream(png.Length + 1024);
+        output.Write(png, 0, IhdrEndOffset);
+        WriteTextEntry(output, "Title", "Anima Studio generated image");
+        WriteTextEntry(output, "Description", parameters.Prompt);
+        WriteTextEntry(output, "Software", "Anima Studio");
+        WriteTextEntry(output, "Source", "Anima Aesthetic 1.1");
+        if (generationSeconds is double seconds && double.IsFinite(seconds) && seconds >= 0)
+            WriteTextEntry(output, "Generation time", seconds.ToString("0.###", CultureInfo.InvariantCulture));
+        WriteTextEntry(output, "Comment", BuildCommentJson(parameters));
+        output.Write(png, IhdrEndOffset, png.Length - IhdrEndOffset);
+        return output.ToArray();
+    }
 }
 
 sealed class SessionImageStore : IDisposable
@@ -571,15 +685,25 @@ class Session(string root)
         Log("save", "Saved");
     }
 
-    public async Task SaveFileAsync(string sourcePngPath, string destinationPath, Guid? requestId = null)
+    public async Task SaveFileAsync(string sourcePngPath, string destinationPath, Guid? requestId = null,
+        Parameters? parameters = null, double? generationSeconds = null)
     {
         if (!Path.IsPathFullyQualified(destinationPath) || !Path.GetExtension(destinationPath).Equals(".png", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Expected an absolute .png path.", nameof(destinationPath));
         if (!File.Exists(sourcePngPath))
             throw new FileNotFoundException("Temporary PNG file not found.", sourcePngPath);
-        await using var source = new FileStream(sourcePngPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
-        await using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
-        await source.CopyToAsync(destination);
+        if (parameters is not null)
+        {
+            byte[] sourceBytes = await File.ReadAllBytesAsync(sourcePngPath);
+            byte[] outputBytes = PngMetadata.Embed(sourceBytes, parameters, generationSeconds);
+            await File.WriteAllBytesAsync(destinationPath, outputBytes);
+        }
+        else
+        {
+            await using var source = new FileStream(sourcePngPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+            await using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+            await source.CopyToAsync(destination);
+        }
         Log("save", "Saved", requestId);
     }
 }
