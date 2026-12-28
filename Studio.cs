@@ -219,6 +219,8 @@ sealed class Studio : Component
     CancellationTokenSource? currentCallCts;
 
     string status = "Ready";
+    string importStatus = "";
+    bool importing;
     string? callId;
     string? diagnostics;
     string copyStatus = "";
@@ -791,6 +793,54 @@ sealed class Studio : Component
             catch (Exception e) { Fail("dashboard", e); Refresh(); }
         }
 
+        async Task LoadPromptFromPngAsync()
+        {
+            if (importing) return;
+            var owner = ReactorApp.PrimaryWindow;
+            if (owner is null)
+            {
+                importStatus = "Main window is unavailable.";
+                Refresh();
+                return;
+            }
+            importing = true;
+            importStatus = "";
+            Refresh();
+            try
+            {
+                var picker = new FileOpenPicker(owner.AppWindow.Id)
+                {
+                    SuggestedStartLocation = PickerLocationId.PicturesLibrary
+                };
+                picker.FileTypeFilter.Add(".png");
+                var file = await picker.PickSingleFileAsync();
+                if (file is null) return;
+                var (found, extractedPrompt, includedCharCaptions) = await PngMetadata.ReadPromptFromFileAsync(file.Path);
+                if (!found)
+                {
+                    importStatus = "No prompt metadata found in this PNG.";
+                    return;
+                }
+                prompt = extractedPrompt;
+                if (running) lastUnappliedState = HasUnappliedChanges();
+                string fileName = Path.GetFileName(file.Path);
+                importStatus = includedCharCaptions
+                    ? $"Loaded prompt (including character captions) from {fileName}."
+                    : $"Loaded prompt from {fileName}.";
+            }
+            catch (Exception e)
+            {
+                importStatus = $"Failed to read PNG metadata: {e.GetType().Name}";
+                try { run.Log("import", $"Failed:{e.GetType().Name}:0x{e.HResult:X8}"); }
+                catch (Exception) { }
+            }
+            finally
+            {
+                importing = false;
+                Refresh();
+            }
+        }
+
         void CopyDiagnostics()
         {
             if (diagnostics is not { } text) return;
@@ -936,6 +986,15 @@ sealed class Studio : Component
             StudioUi.WrappingRow(8,
                 TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180),
                 ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").MinWidth(180)),
+            StudioUi.WrappingRow(8,
+                Button("Load Prompt from PNG…", () => { _ = LoadPromptFromPngAsync(); })
+                    .IsEnabled(!importing)
+                    .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center)),
+            importStatus.Length > 0
+                ? Caption(importStatus)
+                    .Foreground(importStatus.StartsWith("Loaded ", StringComparison.Ordinal) ? Theme.SecondaryText : Theme.SystemCritical)
+                    .TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
+                : null,
             Border(Empty()).Height(1).Background(Theme.DividerStroke).Margin(0, 4),
             BodyStrong("Session & Diagnostics"),
             StudioUi.WrappingRow(12,

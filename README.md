@@ -112,6 +112,11 @@ Default 以外は [Cls.with_options](https://modal.com/docs/reference/modal.Cls#
   純粋な ASCII は `tEXt` チャンク、非 ASCII を含む場合は文字化けを防ぐため非圧縮 UTF-8 の `iTXt` チャンクとして書き出す。一時ファイルと通知プレビューには含めない。
 - セッション一時フォルダーは `.lock` ファイルで保護し、メインウィンドウ通常終了時に削除する。異常終了で残ったロック解除済みフォルダーは次回起動時に掃除する。
 
+**Load Prompt from PNG…**（プロンプト・パラメータ欄の下）から PNG ファイルを選ぶと、
+メタデータ内の正プロンプト（`Comment` の `prompt` / NovelAI V4 以降の `v4_prompt.caption.base_caption` と `char_captions`、なければ `Description`）を
+**Prompt** 欄へ読み込む。Negative prompt や他のパラメータ・キャラ選択は変更しない。
+連続生成中はドラフトのみ更新するため、反映する場合は **Apply to Next** を押す。
+
 **Open Modal Dashboard** は生成中も利用できる。Modal が受理すると画面に Call ID が表示される。
 エラー時は **Copy Diagnostics** でエラーコード・対象環境と App・要求 ID・取得できた Call ID をコピーできる。
 ボタンが使えない場合は読み取り専用の Diagnostics 欄から選択してコピーする。

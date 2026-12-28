@@ -377,6 +377,163 @@ static class PngMetadata
         output.Write(png, IhdrEndOffset, png.Length - IhdrEndOffset);
         return output.ToArray();
     }
+
+    static string DecodeTextBytes(ReadOnlySpan<byte> bytes)
+    {
+        try
+        {
+            var utf8Strict = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            return utf8Strict.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            return Encoding.Latin1.GetString(bytes);
+        }
+    }
+
+    static Dictionary<string, string> ReadTextChunks(byte[] png)
+    {
+        _ = SessionImageStore.ReadPngDimensions(png);
+        var chunks = new Dictionary<string, string>(StringComparer.Ordinal);
+        int offset = 8;
+        while (offset + 12 <= png.Length)
+        {
+            uint rawLen = BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset, 4));
+            if (rawLen > int.MaxValue || offset + 12L + rawLen > png.Length)
+                throw new InvalidDataException("Truncated or invalid PNG chunk.");
+            int len = (int)rawLen;
+            var typeSpan = png.AsSpan(offset + 4, 4);
+            var dataSpan = png.AsSpan(offset + 8, len);
+
+            if (typeSpan.SequenceEqual("tEXt"u8))
+            {
+                int nul = dataSpan.IndexOf((byte)0);
+                if (nul > 0)
+                {
+                    string key = Encoding.Latin1.GetString(dataSpan[..nul]);
+                    chunks.TryAdd(key, DecodeTextBytes(dataSpan[(nul + 1)..]));
+                }
+            }
+            else if (typeSpan.SequenceEqual("iTXt"u8))
+            {
+                int nul1 = dataSpan.IndexOf((byte)0);
+                if (nul1 > 0 && nul1 + 3 <= dataSpan.Length && dataSpan[nul1 + 1] == 0)
+                {
+                    string key = Encoding.Latin1.GetString(dataSpan[..nul1]);
+                    int restStart = nul1 + 3;
+                    int relNul2 = dataSpan[restStart..].IndexOf((byte)0);
+                    if (relNul2 >= 0)
+                    {
+                        int afterLang = restStart + relNul2 + 1;
+                        int relNul3 = dataSpan[afterLang..].IndexOf((byte)0);
+                        if (relNul3 >= 0)
+                        {
+                            string value = Encoding.UTF8.GetString(dataSpan[(afterLang + relNul3 + 1)..]);
+                            chunks.TryAdd(key, value);
+                        }
+                    }
+                }
+            }
+            else if (typeSpan.SequenceEqual("IEND"u8))
+            {
+                break;
+            }
+
+            offset += 12 + len;
+        }
+        return chunks;
+    }
+
+    public static bool TryExtractPrompt(byte[] png, out string prompt, out bool includedCharCaptions)
+    {
+        prompt = "";
+        includedCharCaptions = false;
+        var chunks = ReadTextChunks(png);
+        string? description = chunks.TryGetValue("Description", out var desc) && !string.IsNullOrWhiteSpace(desc)
+            ? desc
+            : null;
+
+        if (chunks.TryGetValue("Comment", out var comment) && !string.IsNullOrWhiteSpace(comment))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(comment);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    string? basePrompt = null;
+                    var charParts = new List<string>();
+                    if (doc.RootElement.TryGetProperty("v4_prompt", out var v4) &&
+                        v4.ValueKind == JsonValueKind.Object &&
+                        v4.TryGetProperty("caption", out var caption) &&
+                        caption.ValueKind == JsonValueKind.Object)
+                    {
+                        if (caption.TryGetProperty("base_caption", out var baseCap) &&
+                            baseCap.ValueKind == JsonValueKind.String &&
+                            !string.IsNullOrWhiteSpace(baseCap.GetString()))
+                        {
+                            basePrompt = baseCap.GetString();
+                        }
+                        if (caption.TryGetProperty("char_captions", out var charCaps) &&
+                            charCaps.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var entry in charCaps.EnumerateArray())
+                            {
+                                if (entry.ValueKind == JsonValueKind.Object &&
+                                    entry.TryGetProperty("char_caption", out var charCap) &&
+                                    charCap.ValueKind == JsonValueKind.String &&
+                                    charCap.GetString() is { } text &&
+                                    !string.IsNullOrWhiteSpace(text))
+                                {
+                                    charParts.Add(text.Trim());
+                                }
+                            }
+                        }
+                    }
+                    if (basePrompt is null &&
+                        doc.RootElement.TryGetProperty("prompt", out var promptProp) &&
+                        promptProp.ValueKind == JsonValueKind.String &&
+                        !string.IsNullOrWhiteSpace(promptProp.GetString()))
+                    {
+                        basePrompt = promptProp.GetString();
+                    }
+                    basePrompt ??= description;
+
+                    if (charParts.Count > 0)
+                    {
+                        includedCharCaptions = true;
+                        var sections = new List<string>(1 + charParts.Count);
+                        if (!string.IsNullOrWhiteSpace(basePrompt))
+                            sections.Add(basePrompt.Trim());
+                        sections.AddRange(charParts);
+                        prompt = string.Join("\n", sections);
+                        return true;
+                    }
+                    if (!string.IsNullOrWhiteSpace(basePrompt))
+                    {
+                        prompt = basePrompt;
+                        return true;
+                    }
+                }
+            }
+            catch (JsonException) { }
+        }
+
+        if (description is not null)
+        {
+            prompt = description;
+            return true;
+        }
+        return false;
+    }
+
+    public static async Task<(bool Found, string Prompt, bool IncludedCharCaptions)> ReadPromptFromFileAsync(string path)
+    {
+        if (!Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Expected an absolute .png path.", nameof(path));
+        byte[] bytes = await File.ReadAllBytesAsync(path);
+        bool found = TryExtractPrompt(bytes, out string prompt, out bool includedCharCaptions);
+        return (found, prompt, includedCharCaptions);
+    }
 }
 
 sealed class SessionImageStore : IDisposable

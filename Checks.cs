@@ -347,6 +347,71 @@ try
                 throw new Exception("UTF-8 Comment JSON round-trip mismatch");
         }
 
+        // Prompt extraction checks (Anima Studio PNG, UTF-8 iTXt, NovelAI V4 char_captions, Description-only, missing)
+        var (foundAscii, extractedAscii, asciiHasChars) = await PngMetadata.ReadPromptFromFileAsync(savedWithMeta);
+        if (!foundAscii || asciiHasChars || extractedAscii != asciiParams.Prompt)
+            throw new Exception($"ReadPromptFromFileAsync ASCII mismatch: {foundAscii} / {asciiHasChars} / {extractedAscii}");
+
+        var savedUtf8Meta = Path.Combine(root, "with-utf8-meta.png");
+        await File.WriteAllBytesAsync(savedUtf8Meta, PngMetadata.Embed(bytes, utf8Params, null));
+        var (foundUtf8, extractedUtf8, utf8HasChars) = await PngMetadata.ReadPromptFromFileAsync(savedUtf8Meta);
+        if (!foundUtf8 || utf8HasChars || extractedUtf8 != utf8Params.Prompt)
+            throw new Exception($"ReadPromptFromFileAsync UTF-8 mismatch: {foundUtf8} / {utf8HasChars} / {extractedUtf8}");
+
+        static byte[] BuildCustomTextPng(byte[] basePng, params (string Key, string Value)[] entries)
+        {
+            static uint Crc32(ReadOnlySpan<byte> chunkType, ReadOnlySpan<byte> chunkData)
+            {
+                uint crc = 0xFFFFFFFFu;
+                foreach (byte b in chunkType.ToArray().Concat(chunkData.ToArray()))
+                {
+                    crc ^= b;
+                    for (int k = 0; k < 8; k++)
+                        crc = (crc & 1) != 0 ? 0xEDB88320u ^ (crc >> 1) : crc >> 1;
+                }
+                return ~crc;
+            }
+            const int ihdrEnd = 8 + 4 + 4 + 13 + 4;
+            using var ms = new MemoryStream();
+            ms.Write(basePng, 0, ihdrEnd);
+            Span<byte> lenBuf = stackalloc byte[4];
+            Span<byte> crcBuf = stackalloc byte[4];
+            foreach (var (key, value) in entries)
+            {
+                var data = System.Text.Encoding.UTF8.GetBytes(key + "\0" + value);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(lenBuf, (uint)data.Length);
+                ms.Write(lenBuf);
+                ms.Write("tEXt"u8);
+                ms.Write(data);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(crcBuf, Crc32("tEXt"u8, data));
+                ms.Write(crcBuf);
+            }
+            ms.Write(basePng, ihdrEnd, basePng.Length - ihdrEnd);
+            return ms.ToArray();
+        }
+
+        // NovelAI V4.5 style: base_caption + non-empty char_captions (empty entries skipped)
+        var naiV4Png = BuildCustomTextPng(bytes,
+            ("Description", "base desc"),
+            ("Comment", """{"prompt":"base prompt","v4_prompt":{"caption":{"base_caption":"{super quality}+, base","char_captions":[{"char_caption":"char_tag,\nindoor scene"},{"char_caption":"  "}]}}}"""));
+        if (!PngMetadata.TryExtractPrompt(naiV4Png, out var v4Prompt, out var v4HasChars) ||
+            !v4HasChars || v4Prompt != "{super quality}+, base\nchar_tag,\nindoor scene")
+            throw new Exception($"NovelAI V4 prompt extraction mismatch: {v4HasChars} / '{v4Prompt}'");
+
+        // Description-only fallback + non-JSON Comment fallback
+        var descOnlyPng = BuildCustomTextPng(bytes, ("Description", "only description"), ("Comment", "not-json"));
+        if (!PngMetadata.TryExtractPrompt(descOnlyPng, out var descPrompt, out var descHasChars) ||
+            descHasChars || descPrompt != "only description")
+            throw new Exception($"Description fallback mismatch: {descHasChars} / '{descPrompt}'");
+
+        // No metadata returns false
+        if (PngMetadata.TryExtractPrompt(bytes, out _, out _))
+            throw new Exception("Plain PNG should report no prompt metadata");
+
+        // Wrong extension rejected
+        try { await PngMetadata.ReadPromptFromFileAsync(wrongExtension); throw new Exception("ReadPromptFromFileAsync accepted .jpg"); }
+        catch (ArgumentException) { }
+
         string liveDir = store.SessionDirectory;
         store.Dispose();
         if (Directory.Exists(liveDir)) throw new Exception("Disposed session directory still exists");
