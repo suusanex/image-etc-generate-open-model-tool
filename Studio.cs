@@ -168,7 +168,7 @@ sealed class PreviewWindow : Component
     }
 }
 
-sealed record CountdownDisplayProps(CountdownClock Clock, string IdleText, int Generation, bool Active, Action OnExpired);
+sealed record CountdownDisplayProps(CountdownClock Clock, string IdleText, int Generation, bool Active, Action<int> OnExpired);
 
 // 毎秒の表示更新をこのコンポーネント内の再描画に閉じ込め、Studio 全体(開いた ComboBox 等)を再描画しない。
 sealed class CountdownDisplay : Component<CountdownDisplayProps>
@@ -184,22 +184,30 @@ sealed class CountdownDisplay : Component<CountdownDisplayProps>
         UseEffect(() =>
         {
             if (!props.Active) return () => { };
+            bool stopped = false;
             var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
             ticker.Interval = TimeSpan.FromSeconds(1);
             ticker.Tick += (_, _) =>
             {
+                // Stop() 前にキュー済みの Tick が、リセット後や停止後の世代へ影響しないようにする。
+                if (stopped || !Props.Active || Props.Generation != props.Generation) return;
                 int remaining = props.Clock.RemainingSeconds;
                 liveGeneration = props.Generation;
                 liveText = GenerationTimer.FormatRemaining(remaining);
                 if (remaining <= 0)
                 {
+                    stopped = true;
                     ticker.Stop();
-                    Props.OnExpired();
+                    Props.OnExpired(props.Generation);
                 }
                 update(n => n + 1);
             };
             ticker.Start();
-            return () => ticker.Stop();
+            return () =>
+            {
+                stopped = true;
+                ticker.Stop();
+            };
         }, props.Generation, props.Active);
 
         string text = props.Active && liveGeneration == props.Generation ? liveText : props.IdleText;
@@ -222,18 +230,28 @@ sealed class KeepWarmEstimate : Component<KeepWarmEstimateProps>
         UseEffect(() =>
         {
             if (!props.Active) return () => { };
+            bool stopped = false;
             var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
             ticker.Interval = TimeSpan.FromSeconds(1);
             ticker.Tick += (_, _) =>
             {
+                if (stopped) return;
                 int left = GenerationFeedback.Remaining(props.Seconds, Stopwatch.GetElapsedTime(props.StartTimestamp));
                 liveStart = props.StartTimestamp;
                 liveText = left > 0 ? $"GPU keep-warm estimate: {left}s remaining" : "Keep-warm estimate elapsed";
-                if (left == 0) ticker.Stop();
+                if (left == 0)
+                {
+                    stopped = true;
+                    ticker.Stop();
+                }
                 update(n => n + 1);
             };
             ticker.Start();
-            return () => ticker.Stop();
+            return () =>
+            {
+                stopped = true;
+                ticker.Stop();
+            };
         }, props.StartTimestamp, props.Active);
 
         string text = liveStart == props.StartTimestamp
@@ -407,9 +425,9 @@ sealed class Studio : Component
         remainingDisplay = GenerationTimer.FormatRemaining(countdownClock.RemainingSeconds);
     }
 
-    bool HandleCountdownExpired()
+    bool HandleCountdownExpired(int generation)
     {
-        if (!countdownActive || appClosing || !running) return false;
+        if (generation != countdownGeneration || !countdownActive || appClosing || !running) return false;
         countdownActive = false;
         remainingDisplay = GenerationTimer.FormatRemaining(0);
         // PUR-001: 00:00 到達で停止を確定させ、リセットによる取消しを許可しない。
@@ -534,6 +552,8 @@ sealed class Studio : Component
         var runClock = Stopwatch.StartNew();
 
         StartCountdownTimer(limitSeconds);
+        // 前回の keep-warm 表示とそのタイマーを、通知リセットの待機前に破棄する。
+        refresh();
         try { await notifications.ResetAsync(notify); }
         catch (Exception e) { notificationStatus = $"Notification setup failed: {e.GetType().Name}"; }
         refresh();
@@ -960,9 +980,9 @@ sealed class Studio : Component
         }.OfType<Element>().ToArray();
         bool canResetTimer = GenerationTimer.CanReset(running, stopAfterCurrent, countdownClock.IsExpired);
 
-        void OnCountdownExpired()
+        void OnCountdownExpired(int generation)
         {
-            if (HandleCountdownExpired()) Refresh();
+            if (HandleCountdownExpired(generation)) Refresh();
         }
 
         string targetSummary = callId is null
