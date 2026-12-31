@@ -168,6 +168,81 @@ sealed class PreviewWindow : Component
     }
 }
 
+sealed record CountdownDisplayProps(CountdownClock Clock, string IdleText, int Generation, bool Active, Action OnExpired);
+
+// 毎秒の表示更新をこのコンポーネント内の再描画に閉じ込め、Studio 全体(開いた ComboBox 等)を再描画しない。
+sealed class CountdownDisplay : Component<CountdownDisplayProps>
+{
+    int liveGeneration = -1;
+    string liveText = "";
+
+    public override Element Render()
+    {
+        var (_, update) = UseReducer(0, threadSafe: true);
+        var props = Props;
+
+        UseEffect(() =>
+        {
+            if (!props.Active) return () => { };
+            var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
+            ticker.Interval = TimeSpan.FromSeconds(1);
+            ticker.Tick += (_, _) =>
+            {
+                int remaining = props.Clock.RemainingSeconds;
+                liveGeneration = props.Generation;
+                liveText = GenerationTimer.FormatRemaining(remaining);
+                if (remaining <= 0)
+                {
+                    ticker.Stop();
+                    Props.OnExpired();
+                }
+                update(n => n + 1);
+            };
+            ticker.Start();
+            return () => ticker.Stop();
+        }, props.Generation, props.Active);
+
+        string text = props.Active && liveGeneration == props.Generation ? liveText : props.IdleText;
+        return TextBlock(text).FontSize(16).SemiBold();
+    }
+}
+
+sealed record KeepWarmEstimateProps(int Seconds, long StartTimestamp, bool Active);
+
+sealed class KeepWarmEstimate : Component<KeepWarmEstimateProps>
+{
+    long liveStart;
+    string liveText = "";
+
+    public override Element Render()
+    {
+        var (_, update) = UseReducer(0, threadSafe: true);
+        var props = Props;
+
+        UseEffect(() =>
+        {
+            if (!props.Active) return () => { };
+            var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
+            ticker.Interval = TimeSpan.FromSeconds(1);
+            ticker.Tick += (_, _) =>
+            {
+                int left = GenerationFeedback.Remaining(props.Seconds, Stopwatch.GetElapsedTime(props.StartTimestamp));
+                liveStart = props.StartTimestamp;
+                liveText = left > 0 ? $"GPU keep-warm estimate: {left}s remaining" : "Keep-warm estimate elapsed";
+                if (left == 0) ticker.Stop();
+                update(n => n + 1);
+            };
+            ticker.Start();
+            return () => ticker.Stop();
+        }, props.StartTimestamp, props.Active);
+
+        string text = liveStart == props.StartTimestamp
+            ? liveText
+            : $"GPU keep-warm estimate: {props.Seconds}s remaining";
+        return Caption(text).Foreground(Theme.SecondaryText);
+    }
+}
+
 sealed class Studio : Component
 {
     static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnimaStudio");
@@ -183,9 +258,9 @@ sealed class Studio : Component
     string keepWarm;
     bool notify = true, includePreview = true;
     string notificationStatus = "";
-    string estimate = "";
-    Microsoft.UI.Dispatching.DispatcherQueueTimer? keepWarmTimer;
-    Microsoft.UI.Dispatching.DispatcherQueueTimer? countdownTimer;
+    KeepWarmEstimateProps? keepWarmEstimate;
+    int countdownGeneration;
+    bool countdownActive;
 
     int characterIndex;
     string characterWeight = CharacterPresets.DefaultWeightInput;
@@ -308,62 +383,43 @@ sealed class Studio : Component
         ReportFailure(summary, code, requestId);
     }
 
-    void StartEstimate(int seconds, Action refresh)
+    void StartEstimate(int seconds) =>
+        keepWarmEstimate = new KeepWarmEstimateProps(seconds, Stopwatch.GetTimestamp(), Active: true);
+
+    void StopEstimate()
     {
-        keepWarmTimer?.Stop();
-        var clock = Stopwatch.StartNew();
-        var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
-        keepWarmTimer = ticker;
-        ticker.Interval = TimeSpan.FromSeconds(1);
-        estimate = $"GPU keep-warm estimate: {seconds}s remaining";
-        ticker.Tick += (_, _) =>
-        {
-            if (ticker != keepWarmTimer || appClosing) return;
-            int left = GenerationFeedback.Remaining(seconds, clock.Elapsed);
-            estimate = left > 0 ? $"GPU keep-warm estimate: {left}s remaining" : "Keep-warm estimate elapsed";
-            if (left == 0) ticker.Stop();
-            refresh();
-        };
-        ticker.Start();
+        if (keepWarmEstimate is { Active: true } current)
+            keepWarmEstimate = current with { Active = false };
     }
 
-    void StartCountdownTimer(int limitSeconds, Action refresh)
+    void StartCountdownTimer(int limitSeconds)
     {
-        countdownTimer?.Stop();
         countdownClock.StartOrReset(limitSeconds);
         remainingDisplay = GenerationTimer.FormatRemaining(limitSeconds);
-        var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
-        countdownTimer = ticker;
-        ticker.Interval = TimeSpan.FromSeconds(1);
-        ticker.Tick += (_, _) =>
-        {
-            if (ticker != countdownTimer || appClosing || !running)
-            {
-                ticker.Stop();
-                return;
-            }
-            int remaining = countdownClock.RemainingSeconds;
-            remainingDisplay = GenerationTimer.FormatRemaining(remaining);
-            if (remaining <= 0)
-            {
-                // PUR-001: 00:00 到達で停止を確定させ、リセットによる取消しを許可しない。
-                if (!stopAfterCurrent)
-                {
-                    stopAfterCurrent = true;
-                    stopReason = "Time limit reached";
-                    status = "Time limit reached. Finishing current image and stopping…";
-                }
-                ticker.Stop();
-            }
-            refresh();
-        };
-        ticker.Start();
+        countdownGeneration++;
+        countdownActive = true;
     }
 
     void StopCountdownTimer()
     {
-        countdownTimer?.Stop();
-        countdownTimer = null;
+        if (!countdownActive) return;
+        countdownActive = false;
+        remainingDisplay = GenerationTimer.FormatRemaining(countdownClock.RemainingSeconds);
+    }
+
+    bool HandleCountdownExpired()
+    {
+        if (!countdownActive || appClosing || !running) return false;
+        countdownActive = false;
+        remainingDisplay = GenerationTimer.FormatRemaining(0);
+        // PUR-001: 00:00 到達で停止を確定させ、リセットによる取消しを許可しない。
+        if (!stopAfterCurrent)
+        {
+            stopAfterCurrent = true;
+            stopReason = "Time limit reached";
+            status = "Time limit reached. Finishing current image and stopping…";
+        }
+        return true;
     }
 
     void ResetTimer(Action refresh)
@@ -377,7 +433,7 @@ sealed class Studio : Component
             return;
         }
         timerNotice = "";
-        StartCountdownTimer(limitSeconds, refresh);
+        StartCountdownTimer(limitSeconds);
         refresh();
     }
 
@@ -460,9 +516,8 @@ sealed class Studio : Component
 
     async Task RunContinuousLoopAsync(Parameters initialDraft, int limitSeconds, Action refresh)
     {
-        keepWarmTimer?.Stop();
-        keepWarmTimer = null;
-        estimate = notificationStatus = copyStatus = applyNotice = timerNotice = "";
+        keepWarmEstimate = null;
+        notificationStatus = copyStatus = applyNotice = timerNotice = "";
         diagnostics = null;
         callId = null;
         requestedGpu = Gpu.Options[gpuIndex].Id;
@@ -478,7 +533,7 @@ sealed class Studio : Component
         bool failed = false;
         var runClock = Stopwatch.StartNew();
 
-        StartCountdownTimer(limitSeconds, refresh);
+        StartCountdownTimer(limitSeconds);
         try { await notifications.ResetAsync(notify); }
         catch (Exception e) { notificationStatus = $"Notification setup failed: {e.GetType().Name}"; }
         refresh();
@@ -610,7 +665,7 @@ sealed class Studio : Component
             {
                 if (!failed && !cancelRequested)
                 {
-                    StartEstimate(initialDraft.KeepWarmSeconds, refresh);
+                    StartEstimate(initialDraft.KeepWarmSeconds);
                     if (stopReason.Length == 0)
                         status = $"Stopped. Generated {runGeneratedCount} image(s).";
                 }
@@ -679,8 +734,7 @@ sealed class Studio : Component
         if (closeCleanupCompleted) return;
         closeCleanupCompleted = true;
         appClosing = true;
-        keepWarmTimer?.Stop();
-        keepWarmTimer = null;
+        StopEstimate();
         StopCountdownTimer();
         try { currentCallCts?.Cancel(); }
         catch (ObjectDisposedException) { }
@@ -726,8 +780,7 @@ sealed class Studio : Component
                 appClosing = true;
                 stopAfterCurrent = true;
                 cancelRequested = true;
-                keepWarmTimer?.Stop();
-                keepWarmTimer = null;
+                StopEstimate();
                 StopCountdownTimer();
                 status = "Closing: requesting remote cancellation…";
                 Refresh();
@@ -897,8 +950,20 @@ sealed class Studio : Component
                 : $"Active for next image: {FormatAppliedSummary()}")
             : "Edits apply when you click Start.";
 
-        var feedbackLine = string.Join("   ", new[] { estimate, notificationStatus, copyStatus }.Where(s => s.Length > 0));
+        var feedbackLine = string.Join("   ", new[] { notificationStatus, copyStatus }.Where(s => s.Length > 0));
+        Element[] feedbackItems = new Element?[]
+        {
+            keepWarmEstimate is null ? null : Component<KeepWarmEstimate, KeepWarmEstimateProps>(keepWarmEstimate),
+            feedbackLine.Length > 0
+                ? Caption(feedbackLine).Foreground(Theme.SecondaryText).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
+                : null
+        }.OfType<Element>().ToArray();
         bool canResetTimer = GenerationTimer.CanReset(running, stopAfterCurrent, countdownClock.IsExpired);
+
+        void OnCountdownExpired()
+        {
+            if (HandleCountdownExpired()) Refresh();
+        }
 
         string targetSummary = callId is null
             ? $"Modal app: {target.App}"
@@ -933,7 +998,12 @@ sealed class Studio : Component
                         .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
                     VStack(0,
                         Caption("Remaining").Foreground(Theme.SecondaryText),
-                        TextBlock(remainingDisplay).FontSize(16).SemiBold())
+                        Component<CountdownDisplay, CountdownDisplayProps>(new CountdownDisplayProps(
+                            countdownClock,
+                            remainingDisplay,
+                            countdownGeneration,
+                            countdownActive && running && !appClosing,
+                            OnCountdownExpired)))
                         .Padding(4, 0)
                         .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
                     Button("Reset Timer", () => ResetTimer(Refresh))
@@ -960,9 +1030,7 @@ sealed class Studio : Component
                     timerNotice.Length > 0
                         ? Caption(timerNotice).Foreground(Theme.SystemCritical).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
                         : null,
-                    feedbackLine.Length > 0
-                        ? Caption(feedbackLine).Foreground(Theme.SecondaryText).TextWrapping(Microsoft.UI.Xaml.TextWrapping.Wrap)
-                        : null))
+                    feedbackItems.Length > 0 ? StudioUi.WrappingRow(18, feedbackItems) : null))
         )
         .AutomationName("Control Bar")
         .Background(Theme.LayerFill)
