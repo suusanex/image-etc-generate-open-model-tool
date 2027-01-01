@@ -21,6 +21,22 @@ dotnet run --file Checks.cs
 .venv\Scripts\python -m unittest -v
 ```
 
+### スタブ実行・GUI 検証（Modal / Python 不要）
+
+実サーバーを一切呼ばず、隔離した一時データディレクトリ（`%TEMP%\AnimaStudioStub-<pid>`）とインプロセススタブワーカー（合成 PNG 生成・通知オフ・サンプルキャラ一覧付き）で GUI を起動できる。`Microsoft.UI.Reactor.Devtools` も有効化されるため、`mur devtools` CLI からツリー確認・操作・スクリーンショット・ログ取得を行える。
+
+```powershell
+dotnet build Studio.Stub.cs
+dotnet run --file Studio.Stub.cs -- --devtools run
+```
+
+主な環境変数（任意）：
+- `ANIMA_STUB_ENQUEUE_MS`（既定 `300`）：受付（`onCall`）までの遅延ミリ秒
+- `ANIMA_STUB_GENERATE_MS`（既定 `2500`）：画像生成完了までの遅延ミリ秒
+- `ANIMA_STUB_CHARACTERS`（既定 `25`）：自動生成するサンプルキャラ数
+- `ANIMA_STUB_ROOT`：一時データディレクトリの保存先を上書き（指定時は終了時に自動削除しない）
+- `ANIMA_STUB_SCROLL_POPUP=1`：`Character` コンボボックスを開いた直後にポップアップを自動スクロールしてリセット有無をデバッグログへ記録する
+
 合成入力・代替プロセス・模擬 API で検証する。Volume を利用できない旨の local 実行警告は想定内。
 認証・モデル取得・GUI 操作・GPU 実行は含まない。
 
