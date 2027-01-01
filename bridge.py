@@ -136,7 +136,12 @@ def call(request_id, params, *, studio=None, cache=None, wait=14 * 60, gpu="Defa
                 studio = studio.with_options(**options)
         generate = studio().generate
         stage = "enqueue"
-        pending = generate.spawn(request_id, params)
+        # 旧デプロイが新しい生成条件を無視して固定モデルで成功するのを防ぐ。
+        if "unetName" in params:
+            unet_name = params.pop("unetName")
+            pending = generate.spawn(request_id, params, unet_name=unet_name)
+        else:
+            pending = generate.spawn(request_id, params)
         if on_call is not None:
             on_call(pending.object_id)
         else:

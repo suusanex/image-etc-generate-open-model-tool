@@ -27,6 +27,41 @@ static class Samplers
     public const string Default = "euler_ancestral";
     // 固定版 ComfyUI の標準サンプラーから、GUI とサーバーで許可する候補を揃える。
     public static readonly string[] Names = [Default, "euler", "dpmpp_2m", "er_sde"];
+    public const string DefaultScheduler = "simple";
+    public static readonly string[] Schedulers = [DefaultScheduler, "sgm_uniform", "karras", "exponential", "normal", "beta", "ddim_uniform"];
+}
+
+record GenerationPreset(string Name, string Sampler, int Steps, [property: JsonRequired] double Cfg,
+    string Scheduler = Samplers.DefaultScheduler, double Shift = 3);
+
+record ModelConfig(JsonElement[] Models);
+record ModelEntry(string Name, string UnetName, JsonElement[] Presets);
+
+record ModelDefinition(string Name, string UnetName, GenerationPreset[] Presets)
+{
+    public const string DefaultName = "Anima Aesthetic 1.1";
+    public const string DefaultFile = "anima-aesthetic-v1.1.safetensors";
+    public const string DefaultPreset = "generation.json";
+
+    public static ModelDefinition Default(Parameters p) => new(DefaultName, DefaultFile,
+        [new(DefaultPreset, p.Sampler, p.Steps, p.Cfg)]);
+
+    public static bool ValidFile(string? name) => name is not null &&
+        name.Length > ".safetensors".Length && name.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) &&
+        !name.Any(char.IsControl) && name.IndexOfAny(['/', '\\', ':']) < 0;
+}
+
+record SamplingDraft(string Steps, string Cfg, int SamplerIndex, int SchedulerIndex = 0, string Shift = "3",
+    string Model = ModelDefinition.DefaultName, string UnetName = ModelDefinition.DefaultFile,
+    string Preset = ModelDefinition.DefaultPreset)
+{
+    public static SamplingDraft FromPreset(ModelDefinition model, int index)
+    {
+        var p = model.Presets[index];
+        return new(p.Steps.ToString(CultureInfo.InvariantCulture), p.Cfg.ToString(CultureInfo.InvariantCulture),
+            Array.IndexOf(Samplers.Names, p.Sampler), Array.IndexOf(Samplers.Schedulers, p.Scheduler),
+            p.Shift.ToString(CultureInfo.InvariantCulture), model.Name, model.UnetName, p.Name);
+    }
 }
 
 record CharacterPreset(string Name = "", string Tag = "");
@@ -79,8 +114,12 @@ static class CharacterPresets
 
 record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
     int Height = 1024, long Seed = -1, int Steps = 30, double Cfg = 4, string Sampler = Samplers.Default,
-    int KeepWarmSeconds = 15)
+    int KeepWarmSeconds = 15, string UnetName = ModelDefinition.DefaultFile,
+    string Scheduler = Samplers.DefaultScheduler, double Shift = 3)
 {
+    [JsonIgnore] public string Model { get; init; } = ModelDefinition.DefaultName;
+    [JsonIgnore] public string Preset { get; init; } = ModelDefinition.DefaultPreset;
+
     public Parameters Resolve()
     {
         static bool Size(int n) => n is >= 64 and <= 2048 && n % 8 == 0;
@@ -90,18 +129,32 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
             throw new ArgumentException();
         if (!Samplers.Names.Contains(Sampler))
             throw new ArgumentException("Unsupported sampler.", nameof(Sampler));
+        if (!ModelDefinition.ValidFile(UnetName) || !Samplers.Schedulers.Contains(Scheduler) ||
+            Shift is not (> 0 and <= 100))
+            throw new ArgumentException("Invalid model, scheduler or shift.");
         return Seed == -1 ? this with { Seed = Random.Shared.NextInt64() } : this;
     }
 
     public static bool TryParseDraft(string? prompt, string? negative, string? widthText, string? heightText,
-        string? seedText, string? stepsText, string? cfgText, int samplerIndex, int keepWarmSeconds,
+        string? seedText, SamplingDraft sampling, int keepWarmSeconds,
         out Parameters result, out string error,
         CharacterPreset? character = null, string? characterWeightText = CharacterPresets.DefaultWeightInput)
     {
         result = default!;
-        if (samplerIndex < 0 || samplerIndex >= Samplers.Names.Length)
+        if (sampling.SamplerIndex < 0 || sampling.SamplerIndex >= Samplers.Names.Length)
         {
             error = "Select a supported sampler.";
+            return false;
+        }
+        if (sampling.SchedulerIndex < 0 || sampling.SchedulerIndex >= Samplers.Schedulers.Length)
+        {
+            error = "Select a supported scheduler.";
+            return false;
+        }
+        if (!double.TryParse(sampling.Shift, NumberStyles.Float, CultureInfo.InvariantCulture, out double shift) ||
+            shift is not (> 0 and <= 100))
+        {
+            error = "Shift must be a number greater than 0 and at most 100.";
             return false;
         }
         if (string.IsNullOrWhiteSpace(prompt))
@@ -123,13 +176,13 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
             error = "Width and Height must be multiples of 8 from 64 to 2048.";
             return false;
         }
-        if (!int.TryParse(stepsText?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int s) ||
+        if (!int.TryParse(sampling.Steps, NumberStyles.Integer, CultureInfo.InvariantCulture, out int s) ||
             s is < 1 or > 100)
         {
             error = "Steps must be an integer from 1 to 100.";
             return false;
         }
-        if (!double.TryParse(cfgText?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double c) ||
+        if (!double.TryParse(sampling.Cfg, NumberStyles.Float, CultureInfo.InvariantCulture, out double c) ||
             !double.IsFinite(c) || c is < 0 or > 100)
         {
             error = "CFG must be a number from 0 to 100.";
@@ -150,7 +203,8 @@ record Parameters(string Prompt = "", string Negative = "", int Width = 1024,
             ? prompt
             : CharacterPresets.ComposePrompt(prompt, character, characterWeight);
         var candidate = new Parameters(effectivePrompt, negative ?? "", w, h, seed, s, c,
-            Samplers.Names[samplerIndex], keepWarmSeconds);
+            Samplers.Names[sampling.SamplerIndex], keepWarmSeconds, sampling.UnetName,
+            Samplers.Schedulers[sampling.SchedulerIndex], shift) { Model = sampling.Model, Preset = sampling.Preset };
         try { _ = candidate.Resolve(); }
         catch (ArgumentException)
         {
@@ -352,7 +406,11 @@ static class PngMetadata
             writer.WriteNumber("scale", parameters.Cfg);
             writer.WriteNumber("seed", parameters.Seed);
             writer.WriteString("sampler", parameters.Sampler);
-            writer.WriteString("scheduler", "simple");
+            writer.WriteString("scheduler", parameters.Scheduler);
+            writer.WriteNumber("shift", parameters.Shift);
+            writer.WriteString("model", parameters.Model);
+            writer.WriteString("unet_name", parameters.UnetName);
+            writer.WriteString("preset", parameters.Preset);
             writer.WriteEndObject();
         }
         return Encoding.UTF8.GetString(buffer.ToArray());
@@ -370,7 +428,7 @@ static class PngMetadata
         WriteTextEntry(output, "Title", "Anima Studio generated image");
         WriteTextEntry(output, "Description", parameters.Prompt);
         WriteTextEntry(output, "Software", "Anima Studio");
-        WriteTextEntry(output, "Source", "Anima Aesthetic 1.1");
+        WriteTextEntry(output, "Source", parameters.Model);
         if (generationSeconds is double seconds && double.IsFinite(seconds) && seconds >= 0)
             WriteTextEntry(output, "Generation time", seconds.ToString("0.###", CultureInfo.InvariantCulture));
         WriteTextEntry(output, "Comment", BuildCommentJson(parameters));
@@ -689,6 +747,9 @@ record WorkerEvent(string Event, string RequestId, string? CallId = null, int Si
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(Parameters))]
+[JsonSerializable(typeof(ModelConfig))]
+[JsonSerializable(typeof(ModelEntry))]
+[JsonSerializable(typeof(GenerationPreset))]
 [JsonSerializable(typeof(ModalSettings))]
 [JsonSerializable(typeof(CharacterPreset))]
 [JsonSerializable(typeof(CharacterConfig))]
@@ -725,6 +786,46 @@ class Session(string root)
         return File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllBytes(path), Wire.Default.Parameters) ?? throw new JsonException()
             : new();
+    }
+
+    public ModelDefinition[] LoadModels(Parameters defaults, Action<string> report)
+    {
+        string path = Path.Combine(root, "models.json");
+        string json = File.Exists(path) ? File.ReadAllText(path) : "";
+        if (string.IsNullOrWhiteSpace(json)) return [ModelDefinition.Default(defaults)];
+        var entries = JsonSerializer.Deserialize(json, Wire.Default.ModelConfig)?.Models
+            ?? throw new JsonException("Expected a models array.");
+        var models = new List<ModelDefinition>();
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ModelEntry? model;
+            try { model = entries[i].Deserialize(Wire.Default.ModelEntry); }
+            catch (JsonException) { model = null; }
+            if (model?.Presets is not { Length: > 0 } || string.IsNullOrWhiteSpace(model.Name) ||
+                model.Name.Contains('\0') || !ModelDefinition.ValidFile(model.UnetName) ||
+                models.Any(m => m.Name == model.Name.Trim()))
+            {
+                report($"models[{i}]");
+                continue;
+            }
+            var presets = new List<GenerationPreset>();
+            for (int j = 0; j < model.Presets.Length; j++)
+            {
+                GenerationPreset? preset;
+                try { preset = model.Presets[j].Deserialize(Wire.Default.GenerationPreset); }
+                catch (JsonException) { preset = null; }
+                if (preset is null || string.IsNullOrWhiteSpace(preset.Name) || presets.Any(p => p.Name == preset.Name.Trim()) ||
+                    !Samplers.Names.Contains(preset.Sampler) || !Samplers.Schedulers.Contains(preset.Scheduler) ||
+                    preset.Steps is < 1 or > 100 || preset.Cfg is not (>= 0 and <= 100) || preset.Shift is not (> 0 and <= 100))
+                {
+                    report($"models[{i}].presets[{j}]");
+                    continue;
+                }
+                presets.Add(preset with { Name = preset.Name.Trim() });
+            }
+            if (presets.Count > 0) models.Add(new(model.Name.Trim(), model.UnetName, [.. presets]));
+        }
+        return models.Count > 0 ? [.. models] : [ModelDefinition.Default(defaults)];
     }
 
     public CharacterPreset[] LoadCharacters()

@@ -21,11 +21,42 @@ class Checks(unittest.TestCase):
         graph = server.workflow(self.p)
         self.assertEqual(graph["4"]["inputs"]["text"], self.p["prompt"])
         self.assertEqual(graph["7"]["inputs"]["seed"], 7)
+        self.assertEqual(graph["1"]["inputs"]["unet_name"], "anima-aesthetic-v1.1.safetensors")
+        self.assertEqual(graph["10"]["inputs"]["shift"], 3)
         self.assertEqual(graph["9"]["inputs"]["images"], ["8", 0])
         for node in graph.values():
             for value in node["inputs"].values():
                 if isinstance(value, list):
                     self.assertIn(value[0], graph)
+
+    @patch("bridge.modal.Cls.from_name")
+    def test_model_switch(self, lookup):
+        params = dict(self.p, unetName="custom.safetensors", scheduler="sgm_uniform", shift=2.75,
+                      sampler="euler", steps=23, cfg=5.5)
+        spawn = lookup.return_value.with_options.return_value.return_value.generate.spawn
+        spawn.return_value.object_id = "fc-test"
+        spawn.return_value.get.return_value = (b"png", "read", None)
+        self.assertEqual(bridge.call("id", params)[0], b"png")
+        graph = server.workflow(spawn.call_args.args[1], **spawn.call_args.kwargs)
+        self.assertEqual(graph["1"]["inputs"]["unet_name"], params["unetName"])
+        self.assertEqual(graph["10"], {"class_type": "ModelSamplingAuraFlow",
+                                       "inputs": {"model": ["1", 0], "shift": 2.75}})
+        inputs = graph["7"]["inputs"]
+        self.assertEqual(inputs["model"], ["10", 0])
+        self.assertEqual(inputs["sampler_name"], "euler")
+        for key in ("scheduler", "steps", "cfg", "seed"):
+            self.assertEqual(inputs[key], params[key])
+
+    def test_invalid_model_inputs(self):
+        for name in ("../x.safetensors", r"..\x.safetensors", "C:x.safetensors", "/x.safetensors",
+                     "x\0.safetensors", "x.ckpt", None):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "model filename"):
+                server.workflow(self.p, name)
+        for shift in (0, -1, 101, float("nan"), float("inf"), True, "3", None):
+            with self.subTest(shift=shift), self.assertRaisesRegex(ValueError, "shift"):
+                server.workflow(dict(self.p, shift=shift))
+        with self.assertRaisesRegex(ValueError, "Unsupported scheduler"):
+            server.workflow(dict(self.p, scheduler="unknown"))
 
     def test_workflow_sampler(self):
         self.p.pop("sampler")
@@ -298,9 +329,13 @@ with patch('modal.Cls.from_name') as lookup:
                   "outputs": {"9": {"images": [{"filename": "a.png"}]}}}
         api.side_effect = [server.URLError("booting"), {}, {"prompt_id": "job"}, {}, {"job": result}]
         with patch.object(Path, "read_bytes", return_value=b"png"), patch.object(Path, "unlink"):
-            self.assertEqual(studio.generate.local(rid, {**self.p, "sampler": "er_sde"})[0], b"png")
+            self.assertEqual(studio.generate.local(rid, {**self.p, "sampler": "er_sde", "shift": 2.5},
+                                                   unet_name="another.safetensors")[0], b"png")
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.2, 0.1])
-        self.assertEqual(api.call_args_list[2].args[1]["prompt"]["7"]["inputs"]["sampler_name"], "er_sde")
+        graph = api.call_args_list[2].args[1]["prompt"]
+        self.assertEqual(graph["1"]["inputs"]["unet_name"], "another.safetensors")
+        self.assertEqual(graph["7"]["inputs"]["sampler_name"], "er_sde")
+        self.assertEqual(graph["10"]["inputs"]["shift"], 2.5)
         self.assertIn("--disable-all-custom-nodes", popen.call_args.args[0])
         result["status"] = {"status_str": "error", "messages": [
             ["execution_error", {"exception_type": "OutOfMemoryError", "node_id": "7",

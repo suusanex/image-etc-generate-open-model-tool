@@ -38,21 +38,24 @@ try
         throw new Exception("Generation feedback");
 
     // Draft parsing & random seed preservation for continuous apply
-    if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 3, 15,
+    if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", new("20", "4.5", 3), 15,
             out var draft, out var draftErr) || draftErr.Length != 0)
         throw new Exception($"Valid draft failed: {draftErr}");
     if (draft.Seed != -1) throw new Exception("Draft should keep Seed=-1 unresolved");
     var seedA = draft.Resolve().Seed;
     var seedB = draft.Resolve().Seed;
     if (seedA < 0 || seedB < 0 || seedA == seedB) throw new Exception("Random seed resolution");
-    if (Parameters.TryParseDraft("   ", "", "1024", "1024", "-1", "20", "4", 0, 15, out _, out _) ||
-        Parameters.TryParseDraft("x", "", "65", "1024", "-1", "20", "4", 0, 15, out _, out _) ||
-        Parameters.TryParseDraft("x", "", "1024", "1024", "-2", "20", "4", 0, 15, out _, out _) ||
-        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "0", "4", 0, 15, out _, out _) ||
-        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "20", "NaN", 0, 15, out _, out _) ||
-        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "20", "4", -1, 15, out _, out _) ||
-        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", "20", "4", 0, 1, out _, out _))
+    var sampling = new SamplingDraft("20", "4", 0);
+    if (Parameters.TryParseDraft("   ", "", "1024", "1024", "-1", sampling, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "65", "1024", "-1", sampling, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "1024", "1024", "-2", sampling, 15, out _, out _) ||
+        Parameters.TryParseDraft("x", "", "1024", "1024", "-1", sampling, 1, out _, out _))
         throw new Exception("Accepted invalid draft");
+    foreach (var bad in new[] { sampling with { Steps = "0" }, sampling with { Cfg = "NaN" },
+        sampling with { SamplerIndex = -1 }, sampling with { SchedulerIndex = -1 }, sampling with { Shift = "0" },
+        sampling with { Shift = "NaN" }, sampling with { Shift = "101" }, sampling with { UnetName = @"..\x.safetensors" } })
+        if (Parameters.TryParseDraft("x", "", "1024", "1024", "-1", bad, 15, out _, out _))
+            throw new Exception($"Accepted invalid sampling: {bad}");
 
     // Character presets loading, weight parsing, and prefix prompt composition
     if (run.LoadCharacters().Length != 0) throw new Exception("Missing characters.json");
@@ -92,7 +95,7 @@ try
     var charA = loadedChars[0];
     foreach (var neutralWeight in new[] { "1", "1.0", "1.00" })
     {
-        if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 0, 15,
+        if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", new("20", "4.5", 0), 15,
                 out var cDraft, out var cErr, charA, neutralWeight) ||
             cErr.Length != 0 ||
             cDraft.Prompt != @"test_char \(a\), synthetic-検査")
@@ -106,29 +109,29 @@ try
         ("10", @"(test_char \(a\):10), synthetic-検査")
     })
     {
-        if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 0, 15,
+        if (!Parameters.TryParseDraft("synthetic-検査", "exclude-test", "1024", "768", "-1", new("20", "4.5", 0), 15,
                 out var wDraft, out var wErr, charA, weightInput) ||
             wErr.Length != 0 ||
             wDraft.Prompt != expected)
             throw new Exception($"Weight '{weightInput}' failed: {wErr} / {wDraft?.Prompt}");
     }
-    if (!Parameters.TryParseDraft("  synthetic-検査", "exclude-test", "1024", "768", "-1", "20", "4.5", 0, 15,
+    if (!Parameters.TryParseDraft("  synthetic-検査", "exclude-test", "1024", "768", "-1", new("20", "4.5", 0), 15,
             out var trimmedDraft, out _, charA, "1") ||
         trimmedDraft.Prompt != @"test_char \(a\), synthetic-検査")
         throw new Exception($"Leading whitespace trim failed: {trimmedDraft?.Prompt}");
     foreach (var emptyPrompt in new[] { "", "   " })
     {
-        if (Parameters.TryParseDraft(emptyPrompt, "", "1024", "1024", "-1", "20", "4", 0, 15,
+        if (Parameters.TryParseDraft(emptyPrompt, "", "1024", "1024", "-1", sampling, 15,
                 out _, out var reqErr, charA, "1.2") || reqErr != "Prompt is required.")
             throw new Exception($"Character selection must still require positive prompt: '{emptyPrompt}' / '{reqErr}'");
     }
     foreach (var badWeight in new[] { "", "   ", "0", "-1", "10.01", "1,2", "NaN", "1e2", "abc" })
     {
-        if (Parameters.TryParseDraft("synthetic-検査", "", "1024", "1024", "-1", "20", "4", 0, 15,
+        if (Parameters.TryParseDraft("synthetic-検査", "", "1024", "1024", "-1", sampling, 15,
                 out _, out _, charA, badWeight))
             throw new Exception($"Accepted invalid character weight: '{badWeight}'");
     }
-    if (!Parameters.TryParseDraft("synthetic-検査", "", "1024", "1024", "-1", "20", "4", 0, 15,
+    if (!Parameters.TryParseDraft("synthetic-検査", "", "1024", "1024", "-1", sampling, 15,
             out var noneDraft, out var noneErr, null, "abc") ||
         noneErr.Length != 0 || noneDraft.Prompt != "synthetic-検査")
         throw new Exception($"Unselected character should ignore weight field: {noneErr} / {noneDraft?.Prompt}");
@@ -179,6 +182,36 @@ try
     File.WriteAllText(config, """{"prompt":"synthetic-検査","negative":"exclude-test","sampler":"er_sde"}""");
     p = run.Load();
     if (p.Sampler != "er_sde") throw new Exception("Sampler from settings");
+
+    var modelsPath = Path.Combine(root, "models.json");
+    var problems = new List<string>();
+    var legacy = run.LoadModels(p, problems.Add).Single();
+    if (legacy.Presets.Single().Sampler != "er_sde") throw new Exception("Legacy sampler lost");
+    File.Copy("models.example.json", modelsPath);
+    var models = run.LoadModels(p, problems.Add);
+    if (problems.Count != 0 || models.Length < 2 || models.Any(m => m.Presets.Length < 2) ||
+        models[0].Presets[0].Sampler != "euler_ancestral") throw new Exception("Model template or priority");
+    File.WriteAllText(modelsPath, """
+        {"models":[null,{"name":"bad","unetName":"../bad.safetensors","presets":[{}]},
+          {"name":"別モデル","unetName":"custom.safetensors","presets":[
+            {"name":"標準","sampler":"er_sde","steps":30,"cfg":4},
+            {"name":"bad","sampler":"euler","steps":"bad","cfg":5},
+            {"name":"bad2","sampler":"euler","steps":20,"cfg":5,"scheduler":"unsupported"},
+            {"name":"比較","sampler":"dpmpp_2m","steps":16,"cfg":3,"shift":1.5}]}]}
+        """);
+    var other = run.LoadModels(p, problems.Add).Single();
+    var standard = SamplingDraft.FromPreset(other, 0);
+    if (problems.Count != 4 || other.Presets.Length != 2 || standard.Shift != "3" ||
+        Samplers.Schedulers[standard.SchedulerIndex] != "simple") throw new Exception("Partial model config");
+    var edited = SamplingDraft.FromPreset(other, 1) with
+    {
+        Steps = "23", Cfg = "5.5", Shift = "2.75", SamplerIndex = Array.IndexOf(Samplers.Names, "euler"),
+        SchedulerIndex = Array.IndexOf(Samplers.Schedulers, "sgm_uniform")
+    };
+    if (!Parameters.TryParseDraft("synthetic-更新後", p.Negative, "832", "1216", "10", edited, 15,
+            out var applied, out var applyError) || applied is not { Width: 832, Height: 1216, Seed: 10,
+            Negative: "exclude-test", Model: "別モデル", Preset: "比較", UnetName: "custom.safetensors" })
+        throw new Exception($"Edited preset: {applyError}");
 
     // Existing single-shot bridge checks
     string? call = null;
@@ -334,16 +367,21 @@ try
         }
 
         // Non-ASCII prompt uses uncompressed UTF-8 iTXt without mojibake
-        var utf8Params = asciiParams with { Prompt = "テスト画像, {super quality}+" };
+        var utf8Params = applied.Resolve() with { Prompt = "テスト画像, {super quality}+" };
         var utf8Chunks = ReadTextChunks(PngMetadata.Embed(bytes, utf8Params, null));
         if (utf8Chunks.ContainsKey("Generation time"))
             throw new Exception("Generation time should be omitted when null");
-        if (utf8Chunks["Description"] != ("iTXt", utf8Params.Prompt) ||
+        if (utf8Chunks["Source"] != ("iTXt", "別モデル") || utf8Chunks["Description"] != ("iTXt", utf8Params.Prompt) ||
             utf8Chunks["Comment"].Type != "iTXt")
             throw new Exception("Non-ASCII prompt should use iTXt chunks");
         using (var commentDoc = JsonDocument.Parse(utf8Chunks["Comment"].Value))
         {
-            if (commentDoc.RootElement.GetProperty("prompt").GetString() != utf8Params.Prompt)
+            var r = commentDoc.RootElement;
+            if (r.GetProperty("prompt").GetString() != utf8Params.Prompt || r.GetProperty("model").GetString() != "別モデル" ||
+                r.GetProperty("unet_name").GetString() != "custom.safetensors" || r.GetProperty("preset").GetString() != "比較" ||
+                r.GetProperty("sampler").GetString() != "euler" || r.GetProperty("scheduler").GetString() != "sgm_uniform" ||
+                r.GetProperty("steps").GetInt32() != 23 || r.GetProperty("scale").GetDouble() != 5.5 ||
+                r.GetProperty("shift").GetDouble() != 2.75 || r.GetProperty("seed").GetInt64() != 10)
                 throw new Exception("UTF-8 Comment JSON round-trip mismatch");
         }
 
@@ -423,8 +461,7 @@ try
         string? wCall1 = null, wCall2 = null, wCall3 = null, wCallLookup = null;
         var wBytes1 = await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 46, KeepWarmSeconds = 73 }, id => wCall1 = id);
         if (wCall1 != "fc-worker0001" || !wBytes1.SequenceEqual(bytes)) throw new Exception("Worker call 1");
-        var wBytes2 = await worker.GenerateAsync(Guid.NewGuid(),
-            p with { Prompt = "synthetic-更新後", Sampler = "euler", Seed = 10 }, id => wCall2 = id);
+        var wBytes2 = await worker.GenerateAsync(Guid.NewGuid(), applied, id => wCall2 = id);
         if (wCall2 != "fc-worker0002" || !wBytes2.SequenceEqual(bytes)) throw new Exception("Worker call 2 (reuse + apply)");
 
         try { await worker.GenerateAsync(Guid.NewGuid(), p with { Seed = 44 }, id => wCallLookup = id); throw new Exception("Expected worker lookup error"); }

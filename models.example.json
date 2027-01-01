@@ -1,0 +1,20 @@
+{
+  "models": [
+    {
+      "name": "Anima Aesthetic 1.1",
+      "unetName": "anima-aesthetic-v1.1.safetensors",
+      "presets": [
+        { "name": "Standard", "sampler": "euler_ancestral", "scheduler": "simple", "steps": 30, "cfg": 4, "shift": 3 },
+        { "name": "Quick", "sampler": "euler", "scheduler": "sgm_uniform", "steps": 20, "cfg": 4, "shift": 3 }
+      ]
+    },
+    {
+      "name": "Anima-Gem 2.9B v3",
+      "unetName": "anima-gem-v3.safetensors",
+      "presets": [
+        { "name": "Standard", "sampler": "er_sde", "scheduler": "sgm_uniform", "steps": 28, "cfg": 4.5, "shift": 3 },
+        { "name": "Custom", "sampler": "dpmpp_2m", "scheduler": "simple", "steps": 24, "cfg": 4, "shift": 2.5 }
+      ]
+    }
+  ]
+}
