@@ -3,7 +3,7 @@
 
 ## Anima Studio（Windows・画像のみ）
 
-Microsoft.UI.Reactor の専用画面から Anima Aesthetic 1.1 で連続生成し、サムネイル一覧と別ウィンドウプレビューで確認・保存する。
+Microsoft.UI.Reactor の専用画面から Anima 系モデルとプリセットを選んで連続生成し、サムネイル一覧と別ウィンドウプレビューで確認・保存する。
 公開 Web エンドポイントは設けず、同じワークスペースの [Modal SDK](https://modal.com/docs/reference/modal.Cls)
 から認証付きで呼び出す。ComfyUI はコンテナ内のループバックだけで動かす。
 Google 連携や VM 操作は不要。動画・他社 GPU は対象外。
@@ -55,6 +55,42 @@ dotnet run --file Studio.Stub.cs -- --devtools run
 .venv\Scripts\modal deploy server.py
 ```
 
+### モデルとプリセットの追加・切替
+
+既存の Modal App も、**この版のクライアントを使う前に `server.py` を再デプロイ**する。旧サーバーでは新しいモデル指定を受け取れない。
+従来の Anima Aesthetic 1.1 だけを使う場合は、モデルの再準備も設定の追加も不要。
+
+1. 追加するモデルの利用条件を確認し、既存の Qwen 3 0.6B テキストエンコーダーと Qwen Image VAE に対応する Anima 系の拡散モデル単体を用意する。
+2. 次の例のように使用先と同じ環境の Volume `anima-weights` の `split_files/diffusion_models/` 直下に手動で配置する。
+   `prepare` は追加モデルを取得しない。配置・差し替え後は既存コンテナのマウントやモデルキャッシュを更新するため、連続生成を止めて再デプロイする。
+
+```powershell
+.venv\Scripts\modal volume put --env main anima-weights .\anima-gem-v3.safetensors /split_files/diffusion_models/
+.venv\Scripts\modal deploy --env main server.py
+```
+
+3. `models.example.json` を `%LOCALAPPDATA%\AnimaStudio\models.json` にコピーして編集し、アプリを再起動する。
+   サンプルの追加モデルのファイル名と各値は記述例。配置した名前に合わせ、使わないモデルは削除する。
+   JSON だけの変更なら再ビルド・再デプロイ不要。起動時のみ読み込み、画面からは書き戻さない。
+
+`models` 配列の各要素に `name`（一意の表示名）、`unetName`（例：`anima-gem-v3.safetensors`。パスを含めず大文字・小文字も配置先と合わせる）、
+`presets`（1件以上）を指定する。各プリセットの `name` はモデル内で一意にし、以下の値を設定する。
+
+| キー | 値 |
+| --- | --- |
+| `sampler` | `euler_ancestral`、`euler`、`dpmpp_2m`、`er_sde` |
+| `scheduler` | `simple`（省略時）、`sgm_uniform`、`karras`、`exponential`、`normal`、`beta`、`ddim_uniform` |
+| `steps` | 1〜100 の整数 |
+| `cfg` | 0〜100 |
+| `shift` | 0 より大きく 100 以下。省略時は固定版 ComfyUI の Anima 既定値 `3`。`ModelSamplingAuraFlow` で適用 |
+
+起動時は先頭の **Model**、モデル切替時はその先頭の **Preset** を選択する。プリセットが `generation.json` の Sampler・Steps・CFG より優先される。
+選択後も5項目を個別に編集できる。モデル・プリセットを切り替えると5項目だけが選択先の値になり、正負のプロンプト、キャラ・倍率、サイズ、Seed、Keep warm 等は維持される。
+モデル切替後の初回は重みの読み込みに時間がかかる場合がある。VRAM 管理は ComfyUI に任せる。未配置モデルでの生成失敗時は別モデルで再試行しない。
+
+`models.json` がない・空・有効なモデルがない場合は Anima Aesthetic 1.1 と互換プリセット `generation.json`（従来の Sampler・Steps・CFG、Scheduler `simple`、Shift `3`）を使用する。
+不正な項目は Diagnostics とログに記録して除外し、他の有効な項目は利用できる。JSON 自体が読めない場合はエラーを記録して互換設定で起動する。
+
 ### 起動と保存
 
 `dotnet run --file Studio.cs` で起動。任意で `generation.example.json` を
@@ -73,10 +109,8 @@ JSON 形式は `{"characters":[{"name":"表示名","tag":"タグ"}]}`。ComfyUI 
 `(None)` にフォールバックし、キャラ未選択での通常生成は継続できる。
 幅・高さは64〜2048の8の倍数、Steps は1〜100、CFG は0〜100（小数点はピリオド）。
 Seed は -1 で毎回ランダム、固定するなら表示された非負整数を入力する。
-サンプラーは **Sampler** で選ぶ。起動時の選択は `generation.json` の `"sampler": "euler_ancestral"` で設定でき、
-未指定なら `euler_ancestral`。ほかに `euler`、`dpmpp_2m`、従来の `er_sde` を選べる。
+互換プリセットの **Sampler** は `generation.json` の `"sampler": "euler_ancestral"` で設定でき、未指定なら `euler_ancestral`。
 画面での変更はその起動中だけ有効で、設定ファイルは書き換えない。設定ファイルを編集した場合は再起動する。
-既存の Modal App で選択を反映させるには、更新後の `server.py` を再デプロイする（モデルの再準備は不要）。
 
 **GPU** は Default（デプロイ時の設定）、L4、A10、L40S、A100-40GB、A100-80GB、H100 から選ぶ。
 選択は `%LOCALAPPDATA%\AnimaStudio\gpu.txt` に保存し、次の **Start** で適用する（実行中のコンテナ構成変更による二重起動を防ぐため、連続生成中はロック）。
@@ -106,7 +140,7 @@ Default 以外は [Cls.with_options](https://modal.com/docs/reference/modal.Cls#
 - **Start**: ドラフト設定・GPU・Keep warm・上限時間を検証し、1枚完了ごとに自動で次を投入する連続生成を開始する（Seed が `-1` の場合は毎枚再抽選）。
   連続生成中は常駐ワーカー（`bridge.py --worker`）で `Cls.from_name` / `hydrate()` / `with_options()` をキャッシュ再利用し、サーバー側の ComfyUI ポーリング間隔も短縮して（起動待機 0.2秒・履歴待機 0.1秒）生成間の待機ロスを抑える。
   エラー発生時は自動再送せずその場で連続投入を停止する（生成済み画像一覧と開いているプレビューは保持）。
-- **ドラフト編集と Apply to Next**: 連続生成中も Character・Character weight・プロンプト・Negative prompt・Width/Height・Steps・CFG・Seed・Sampler は編集できる。
+- **ドラフト編集と Apply to Next**: 連続生成中も Model・Preset・Character・Character weight・プロンプト・Negative prompt・Width/Height・Steps・CFG・Seed・Sampler・Scheduler・Shift は編集できる。
   編集途中の内容は送信されず、**Apply to Next** を押して検証が通った時点から次の画像生成開始に反映される（実行中の1枚は中断しない）。
   適用失敗時はエラーを表示し、直前の有効設定と連続生成を維持する。ボタン下に未適用編集の有無と次回使用設定の要約を表示する。
 - **上限時間タイマー（Time limit [min or MM:SS]）**: 整数分（1〜120、既定 `5` = `05:00`）または `MM:SS`（`00:10`〜`120:00`）を1つの入力欄で指定する。上限枚数や概算コスト表示は設けない。
@@ -124,7 +158,9 @@ Default 以外は [Cls.with_options](https://modal.com/docs/reference/modal.Cls#
 - 一覧のサムネイルまたは **Open Preview** をクリックすると、画像ごとにモードレスの別ウィンドウが開く（同じ画像を再選択すると既存ウィンドウを復元・前面化）。複数画像を並べて見比べられる。
 - フル解像度画像は開いているプレビューウィンドウ分だけ一時ファイルから読み込み、ウィンドウを閉じると解放する。
 - **Save PNG As…** は各プレビューウィンドウ内に配置し、メイン画面の連続生成中でも実行できる（保存ダイアログの親は各プレビューウィンドウ自身）。
-  保存する PNG には NovelAI と同様のテキストメタデータ（`Title`、`Description`、`Software`、`Source`、`Generation time`、JSON 形式の `Comment`：`prompt` / `uc` / `steps` / `width` / `height` / `scale` / `seed` / `sampler` / `scheduler`）をクライアント側で埋め込む（`server.py` の再デプロイは不要）。
+  保存する PNG には `Title`、`Description`、`Software`、`Source`（モデル表示名）、`Generation time`、JSON 形式の `Comment` をクライアント側で埋め込む。
+  `Comment` は `model`（表示名）/ `unet_name`（ファイル名）/ `preset`（編集元のプリセット名）/ `prompt` / `uc` / `steps` / `width` / `height` / `scale`（CFG）/ `seed` / `sampler` / `scheduler` / `shift`。
+  保存時の画面やプリセット既定値ではなく、各画像の送信時に確定した実値（個別編集、キャラ合成、ランダム Seed の抽選後）を記録する。
   純粋な ASCII は `tEXt` チャンク、非 ASCII を含む場合は文字化けを防ぐため非圧縮 UTF-8 の `iTXt` チャンクとして書き出す。一時ファイルと通知プレビューには含めない。
 - セッション一時フォルダーは `.lock` ファイルで保護し、メインウィンドウ通常終了時に削除する。異常終了で残ったロック解除済みフォルダーは次回起動時に掃除する。
 

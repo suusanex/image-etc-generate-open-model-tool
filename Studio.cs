@@ -54,6 +54,9 @@ sealed record GeneratedImage(
 
 static class StudioUi
 {
+    public static string SamplingSummary(Parameters p) => FormattableString.Invariant(
+        $"{p.Model} / {p.Preset} · {p.Sampler} · {p.Scheduler} · Steps {p.Steps} · CFG {p.Cfg} · Shift {p.Shift}");
+
     public static Element WrappingRow(double spacing, params Element[] children) =>
         FlexRow(children) with
         {
@@ -155,8 +158,7 @@ sealed class PreviewWindow : Component
         }
 
         string metadata = $"#{item.Number} · {item.PixelWidth}×{item.PixelHeight} · Seed: {item.Parameters.Seed} · " +
-                          $"{item.Parameters.Sampler} · Steps {item.Parameters.Steps} · " +
-                          $"CFG {item.Parameters.Cfg.ToString(CultureInfo.InvariantCulture)} · " +
+                          $"{StudioUi.SamplingSummary(item.Parameters)} · " +
                           $"GPU: {item.RequestedGpu} · {item.ElapsedSeconds:F1}s";
 
         var header = VStack(6,
@@ -389,8 +391,12 @@ sealed class Studio : Component
 
     int characterIndex;
     string characterWeight = CharacterPresets.DefaultWeightInput;
-    string prompt, negative, width, height, seed, steps, cfg;
-    int samplerIndex;
+    string prompt, negative, width, height, seed;
+    readonly ModelDefinition[] models;
+    readonly string[] modelLabels;
+    string[] presetLabels;
+    int modelIndex, presetIndex;
+    SamplingDraft sampling;
     int gpuIndex;
     string requestedGpu = "Default";
 
@@ -456,10 +462,22 @@ sealed class Studio : Component
         width = p.Width.ToString(CultureInfo.InvariantCulture);
         height = p.Height.ToString(CultureInfo.InvariantCulture);
         seed = p.Seed.ToString(CultureInfo.InvariantCulture);
-        steps = p.Steps.ToString(CultureInfo.InvariantCulture);
-        cfg = p.Cfg.ToString(CultureInfo.InvariantCulture);
-        samplerIndex = Array.IndexOf(Samplers.Names, p.Sampler);
-        if (samplerIndex < 0) status = "Unsupported sampler in generation.json. Select a sampler.";
+        try
+        {
+            var skipped = new List<string>();
+            models = run.LoadModels(p, skipped.Add);
+            if (skipped.Count > 0)
+                LogFailure("models", $"Ignored invalid models.json entries: {string.Join(", ", skipped)}", "models:InvalidEntries");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            Fail("models.json: using default model", e);
+            models = [ModelDefinition.Default(p)];
+        }
+        modelLabels = models.Select(m => m.Name).ToArray();
+        presetLabels = models[0].Presets.Select(x => x.Name).ToArray();
+        sampling = SamplingDraft.FromPreset(models[0], 0);
+        if (sampling.SamplerIndex < 0) status = "Unsupported sampler in generation.json. Select a sampler.";
         try { characters = run.LoadCharacters(); }
         catch (Exception e) { characters = []; Fail("characters", e); }
         characterLabels = CharacterPresets.BuildLabels(characters);
@@ -480,8 +498,8 @@ sealed class Studio : Component
         string.Join("\u001f",
             characterIndex.ToString(CultureInfo.InvariantCulture),
             SelectedCharacter is null ? "" : characterWeight.Trim(),
-            prompt, negative, width.Trim(), height.Trim(), steps.Trim(), cfg.Trim(), seed.Trim(),
-            samplerIndex >= 0 && samplerIndex < Samplers.Names.Length ? Samplers.Names[samplerIndex] : "?");
+            prompt, negative, width.Trim(), height.Trim(), seed.Trim(), modelIndex, presetIndex,
+            sampling.Steps.Trim(), sampling.Cfg.Trim(), sampling.Shift.Trim(), sampling.SamplerIndex, sampling.SchedulerIndex);
 
     bool HasUnappliedChanges() =>
         running && appliedSnapshotKey is not null && !string.Equals(CurrentDraftKey(), appliedSnapshotKey, StringComparison.Ordinal);
@@ -492,7 +510,7 @@ sealed class Studio : Component
         string flatPrompt = string.Join(" ", p.Prompt.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (flatPrompt.Length > 48) flatPrompt = flatPrompt[..48] + "…";
         string seedLabel = p.Seed == -1 ? "random" : p.Seed.ToString(CultureInfo.InvariantCulture);
-        return $"{p.Width}×{p.Height} · {p.Sampler} · Steps {p.Steps} · CFG {p.Cfg.ToString(CultureInfo.InvariantCulture)} · Seed {seedLabel} · \"{flatPrompt}\"";
+        return $"{p.Width}×{p.Height} · {StudioUi.SamplingSummary(p)} · Seed {seedLabel} · \"{flatPrompt}\"";
     }
 
     void ReportFailure(string summary, string code, Guid? requestId = null)
@@ -503,10 +521,11 @@ sealed class Studio : Component
         copyStatus = "";
     }
 
-    void Fail(string stage, Exception error, Guid? requestId = null)
+    void Fail(string stage, Exception error, Guid? requestId = null) =>
+        LogFailure(stage, $"Operation failed: {stage}.", $"{stage}:{error.GetType().Name}:0x{error.HResult:X8}", requestId);
+
+    void LogFailure(string stage, string summary, string code, Guid? requestId = null)
     {
-        string code = $"{stage}:{error.GetType().Name}:0x{error.HResult:X8}";
-        string summary = $"Operation failed: {stage}.";
         try { run.Log(stage, code, requestId); }
         catch (Exception) { summary += " (log unavailable)"; }
         ReportFailure(summary, code, requestId);
@@ -594,8 +613,8 @@ sealed class Studio : Component
     void ApplyDraft(Action refresh)
     {
         if (!running || appliedDraft is null) return;
-        if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, steps, cfg,
-                samplerIndex, appliedDraft.KeepWarmSeconds, out var updated, out string err,
+        if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, sampling,
+                appliedDraft.KeepWarmSeconds, out var updated, out string err,
                 SelectedCharacter, characterWeight))
         {
             applyNotice = $"Apply failed: {err} (keeping previous active settings)";
@@ -611,7 +630,7 @@ sealed class Studio : Component
 
     void StartContinuous(Action refresh)
     {
-        if (running || samplerIndex < 0 || gpuIndex < 0) return;
+        if (running || sampling.SamplerIndex < 0 || gpuIndex < 0) return;
         if (imageStore is null)
         {
             status = "Temporary session storage is unavailable.";
@@ -625,8 +644,8 @@ sealed class Studio : Component
             refresh();
             return;
         }
-        if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, steps, cfg,
-                samplerIndex, keepWarmSeconds, out var initialDraft, out string paramError,
+        if (!Parameters.TryParseDraft(prompt, negative, width, height, seed, sampling,
+                keepWarmSeconds, out var initialDraft, out string paramError,
                 SelectedCharacter, characterWeight))
         {
             status = paramError;
@@ -1046,11 +1065,27 @@ sealed class Studio : Component
             Refresh();
         }
 
-        void SelectSampler(int index)
+        void SelectModel(int index)
         {
-            if (index < 0 || index >= Samplers.Names.Length || index == samplerIndex) return;
-            if (samplerIndex < 0) status = "Ready";
-            samplerIndex = index;
+            if (index < 0 || index >= models.Length || index == modelIndex) return;
+            modelIndex = index;
+            presetLabels = models[index].Presets.Select(p => p.Name).ToArray();
+            presetIndex = -1;
+            SelectPreset(0);
+        }
+
+        void SelectPreset(int index)
+        {
+            if (index < 0 || index >= presetLabels.Length || index == presetIndex) return;
+            presetIndex = index;
+            SetSampling(SamplingDraft.FromPreset(models[modelIndex], index));
+        }
+
+        void SetSampling(SamplingDraft value)
+        {
+            if (value == sampling) return;
+            if (sampling.SamplerIndex < 0 && value.SamplerIndex >= 0) status = "Ready";
+            sampling = value;
             if (running) lastUnappliedState = HasUnappliedChanges();
             Refresh();
         }
@@ -1211,7 +1246,7 @@ sealed class Studio : Component
             VStack(8,
                 StudioUi.WrappingRow(8,
                     Button("Start", () => StartContinuous(Refresh)).AccentButton()
-                        .IsEnabled(!running && samplerIndex >= 0 && gpuIndex >= 0)
+                        .IsEnabled(!running && sampling.SamplerIndex >= 0 && gpuIndex >= 0)
                         .VAlign(Microsoft.UI.Xaml.VerticalAlignment.Center),
                     Button("Apply to Next", () => ApplyDraft(Refresh))
                         .IsEnabled(running && unappliedNow)
@@ -1265,6 +1300,15 @@ sealed class Studio : Component
         .BorderThickness(bottom: 1)
         .Padding(twoColumn ? 20 : 12, 8);
 
+        Element modelRow = UseMemo(
+            () => StudioUi.WrappingRow(8,
+                Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
+                    modelLabels, modelIndex, "Model", 240, double.NaN, true, SelectModel)),
+                Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
+                    presetLabels, presetIndex, "Preset", 180, double.NaN, true, SelectPreset))
+                    .WithKey(modelIndex.ToString())),
+            modelLabels, modelIndex, presetLabels, presetIndex);
+
         Element characterRow = UseMemo(
             () => StudioUi.WrappingRow(8,
                 Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
@@ -1275,10 +1319,17 @@ sealed class Studio : Component
 
         Element samplerRow = UseMemo(
             () => StudioUi.WrappingRow(8,
-                TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180),
                 Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
-                    Samplers.Names, samplerIndex, "Sampler", double.NaN, 180, true, SelectSampler))),
-            seed, samplerIndex);
+                    Samplers.Names, sampling.SamplerIndex, "Sampler", double.NaN, 180, true, i =>
+                    {
+                        if (i >= 0 && i < Samplers.Names.Length) SetSampling(sampling with { SamplerIndex = i });
+                    })),
+                Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
+                    Samplers.Schedulers, sampling.SchedulerIndex, "Scheduler", double.NaN, 180, true, i =>
+                    {
+                        if (i >= 0 && i < Samplers.Schedulers.Length) SetSampling(sampling with { SchedulerIndex = i });
+                    }))),
+            sampling.SamplerIndex, sampling.SchedulerIndex);
 
         Element gpuRow = UseMemo(
             () => StudioUi.WrappingRow(12,
@@ -1288,15 +1339,18 @@ sealed class Studio : Component
             gpuIndex, keepWarm, running);
 
         Element editPane = VStack(12,
-            SubHeading("Anima Aesthetic 1.1"),
+            modelRow,
             characterRow,
             PromptBox("Prompt", prompt, v => UpdateDraft(() => prompt = v), 96, 260),
             PromptBox("Negative prompt", negative, v => UpdateDraft(() => negative = v), 72, 200),
             StudioUi.WrappingRow(8,
                 TextBox(width, v => UpdateDraft(() => width = v)).Header("Width").Width(92),
                 TextBox(height, v => UpdateDraft(() => height = v)).Header("Height").Width(92),
-                TextBox(steps, v => UpdateDraft(() => steps = v)).Header("Steps").Width(92),
-                TextBox(cfg, v => UpdateDraft(() => cfg = v)).Header("CFG").Width(92)),
+                TextBox(sampling.Steps, v => UpdateDraft(() => sampling = sampling with { Steps = v })).Header("Steps").Width(92),
+                TextBox(sampling.Cfg, v => UpdateDraft(() => sampling = sampling with { Cfg = v })).Header("CFG").Width(92)),
+            StudioUi.WrappingRow(8,
+                TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180),
+                TextBox(sampling.Shift, v => UpdateDraft(() => sampling = sampling with { Shift = v })).Header("Shift").Width(92)),
             samplerRow,
             StudioUi.WrappingRow(8,
                 Button("Load Prompt from PNG…", () => { _ = LoadPromptFromPngAsync(); })

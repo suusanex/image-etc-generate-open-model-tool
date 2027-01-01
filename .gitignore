@@ -435,6 +435,7 @@ __pycache__/
 generation.json
 settings.json
 characters.json
+models.json
 *.png
 logs/
 *.jsonl

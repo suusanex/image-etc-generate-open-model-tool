@@ -61,6 +61,10 @@ def run_worker():
         p = req["params"]
         assert p["prompt"] in ("synthetic-検査", "synthetic-更新後") and p["negative"] == "exclude-test"
         assert p["sampler"] in ("er_sde", "euler")
+        if p["seed"] == 10:
+            assert p["unetName"] == "custom.safetensors" and p["scheduler"] == "sgm_uniform"
+            assert (p["sampler"], p["steps"], p["cfg"], p["shift"]) == ("euler", 23, 5.5, 2.75)
+            assert "model" not in p and "preset" not in p
         assert p["seed"] >= 0 and len(rid) == 32
         print(p, file=sys.stderr, flush=True)
 

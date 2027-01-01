@@ -40,24 +40,34 @@ image = (base.apt_install("git", "libgl1", "libglib2.0-0")
                        "pip install -r /comfy/requirements.txt"))
 
 
-def workflow(p):
+def workflow(p, unet_name=unet):
+    if (not isinstance(unet_name, str) or len(unet_name) <= len(".safetensors") or
+            not unet_name.lower().endswith(".safetensors") or re.search(r"[/\\:\x00-\x1f\x7f-\x9f]", unet_name)):
+        raise ValueError("Invalid model filename")
     sampler = p.get("sampler", "euler_ancestral")
     if sampler not in ("euler_ancestral", "euler", "dpmpp_2m", "er_sde"):
         raise ValueError("Unsupported sampler")
+    scheduler = p.get("scheduler", "simple")
+    if scheduler not in ("simple", "sgm_uniform", "karras", "exponential", "normal", "beta", "ddim_uniform"):
+        raise ValueError("Unsupported scheduler")
+    shift = p.get("shift", 3)
+    if type(shift) not in (int, float) or not 0 < shift <= 100:
+        raise ValueError("Invalid shift")
 
     def node(kind, **inputs):
         return {"class_type": kind, "inputs": inputs}
 
     return {
-        "1": node("UNETLoader", unet_name=unet, weight_dtype="default"),
+        "1": node("UNETLoader", unet_name=unet_name, weight_dtype="default"),
         "2": node("CLIPLoader", clip_name=clip, type="stable_diffusion"),
         "3": node("VAELoader", vae_name=vae),
         "4": node("CLIPTextEncode", clip=["2", 0], text=p["prompt"]),
         "5": node("CLIPTextEncode", clip=["2", 0], text=p["negative"]),
         "6": node("EmptyLatentImage", width=p["width"], height=p["height"], batch_size=1),
-        "7": node("KSampler", model=["1", 0], positive=["4", 0], negative=["5", 0],
+        "10": node("ModelSamplingAuraFlow", model=["1", 0], shift=shift),
+        "7": node("KSampler", model=["10", 0], positive=["4", 0], negative=["5", 0],
                   latent_image=["6", 0], seed=p["seed"], steps=p["steps"], cfg=p["cfg"],
-                  sampler_name=sampler, scheduler="simple", denoise=1.0),
+                  sampler_name=sampler, scheduler=scheduler, denoise=1.0),
         "8": node("VAEDecode", samples=["7", 0], vae=["3", 0]),
         "9": node("SaveImage", images=["8", 0], filename_prefix="result"),
     }
@@ -84,7 +94,7 @@ def execution_error(status):
         if kind == "execution_error":
             node = str(data.get("node_id"))
             name = str(data.get("exception_type"))
-            if re.fullmatch(r"[1-9]", node) and re.fullmatch(r"[\w.]{1,96}", name, re.ASCII):
+            if re.fullmatch(r"[1-9]|10", node) and re.fullmatch(r"[\w.]{1,96}", name, re.ASCII):
                 return f"node{node}.{name}"
     return "ExecutionFailed"
 
@@ -127,7 +137,7 @@ class Studio:
     process = None
 
     @modal.method()
-    def generate(self, request_id, params):
+    def generate(self, request_id, params, unet_name=unet):
         start = time.monotonic()
         stage = "setup"
         problem = None
@@ -147,7 +157,7 @@ class Studio:
         try:
             if rid == "invalid":
                 raise ValueError()
-            graph = workflow(params)
+            graph = workflow(params, unet_name)
             if modal.is_local():
                 raise RuntimeError("ComfyUI requires the deployed Modal container")
             if self.process is None or self.process.poll() is not None:
