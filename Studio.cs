@@ -20,7 +20,25 @@ using System.Globalization;
 using System.Diagnostics;
 using Windows.ApplicationModel.DataTransfer;
 
+#if !ANIMA_STUB
 ReactorApp.Run<Studio>(new WindowSpec { Title = "Anima Studio", Width = 1180, Height = 880, MinWidth = 420, MinHeight = 520 });
+#endif
+
+interface IGenerationWorker : IAsyncDisposable, IDisposable
+{
+    Task<byte[]> GenerateAsync(Guid requestId, Parameters input, Action<string>? onCall = null,
+        string gpu = "Default", Func<bool>? terminateContainers = null, CancellationToken cancel = default);
+}
+
+sealed class BridgeWorkerAdapter(BridgeWorker inner) : IGenerationWorker
+{
+    public Task<byte[]> GenerateAsync(Guid requestId, Parameters input, Action<string>? onCall = null,
+        string gpu = "Default", Func<bool>? terminateContainers = null, CancellationToken cancel = default) =>
+        inner.GenerateAsync(requestId, input, onCall, gpu, terminateContainers, cancel);
+
+    public ValueTask DisposeAsync() => inner.DisposeAsync();
+    public void Dispose() => inner.Dispose();
+}
 
 sealed record GeneratedImage(
     int Number,
@@ -170,19 +188,24 @@ sealed class PreviewWindow : Component
 
 sealed record CountdownDisplayProps(CountdownClock Clock, string IdleText, int Generation, bool Active, Action<int> OnExpired);
 
-// 毎秒の表示更新をこのコンポーネント内の再描画に閉じ込め、Studio 全体(開いた ComboBox 等)を再描画しない。
+// 毎秒の表示更新で親 Studio の再描画を誘発しないよう、UseReducer を使わず TextBlock.Text を直接更新する。
 sealed class CountdownDisplay : Component<CountdownDisplayProps>
 {
+    Controls.TextBlock? textBlock;
     int liveGeneration = -1;
     string liveText = "";
 
     public override Element Render()
     {
-        var (_, update) = UseReducer(0, threadSafe: true);
         var props = Props;
+        string text = props.Active && liveGeneration == props.Generation ? liveText : props.IdleText;
+        if (textBlock is not null)
+            textBlock.Text = text;
 
         UseEffect(() =>
         {
+            if (textBlock is not null)
+                textBlock.Text = props.Active && liveGeneration == props.Generation ? liveText : props.IdleText;
             if (!props.Active) return () => { };
             bool stopped = false;
             var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
@@ -194,13 +217,17 @@ sealed class CountdownDisplay : Component<CountdownDisplayProps>
                 int remaining = props.Clock.RemainingSeconds;
                 liveGeneration = props.Generation;
                 liveText = GenerationTimer.FormatRemaining(remaining);
+                if (textBlock is not null)
+                    textBlock.Text = liveText;
+#if ANIMA_STUB
+                Debug.WriteLine($"[stub] CountdownDisplay tick gen={props.Generation} rem={remaining}");
+#endif
                 if (remaining <= 0)
                 {
                     stopped = true;
                     ticker.Stop();
                     Props.OnExpired(props.Generation);
                 }
-                update(n => n + 1);
             };
             ticker.Start();
             return () =>
@@ -210,8 +237,13 @@ sealed class CountdownDisplay : Component<CountdownDisplayProps>
             };
         }, props.Generation, props.Active);
 
-        string text = props.Active && liveGeneration == props.Generation ? liveText : props.IdleText;
-        return TextBlock(text).FontSize(16).SemiBold();
+        return TextBlock(text).FontSize(16).SemiBold().Set(tb =>
+        {
+            textBlock = tb;
+            string current = Props.Active && liveGeneration == Props.Generation ? liveText : Props.IdleText;
+            if (tb.Text != current)
+                tb.Text = current;
+        });
     }
 }
 
@@ -219,16 +251,27 @@ sealed record KeepWarmEstimateProps(int Seconds, long StartTimestamp, bool Activ
 
 sealed class KeepWarmEstimate : Component<KeepWarmEstimateProps>
 {
+    Controls.TextBlock? textBlock;
     long liveStart;
     string liveText = "";
 
     public override Element Render()
     {
-        var (_, update) = UseReducer(0, threadSafe: true);
         var props = Props;
+        string text = liveStart == props.StartTimestamp
+            ? liveText
+            : $"GPU keep-warm estimate: {props.Seconds}s remaining";
+        if (textBlock is not null)
+            textBlock.Text = text;
 
         UseEffect(() =>
         {
+            if (textBlock is not null)
+            {
+                textBlock.Text = liveStart == props.StartTimestamp
+                    ? liveText
+                    : $"GPU keep-warm estimate: {props.Seconds}s remaining";
+            }
             if (!props.Active) return () => { };
             bool stopped = false;
             var ticker = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
@@ -239,12 +282,13 @@ sealed class KeepWarmEstimate : Component<KeepWarmEstimateProps>
                 int left = GenerationFeedback.Remaining(props.Seconds, Stopwatch.GetElapsedTime(props.StartTimestamp));
                 liveStart = props.StartTimestamp;
                 liveText = left > 0 ? $"GPU keep-warm estimate: {left}s remaining" : "Keep-warm estimate elapsed";
+                if (textBlock is not null)
+                    textBlock.Text = liveText;
                 if (left == 0)
                 {
                     stopped = true;
                     ticker.Stop();
                 }
-                update(n => n + 1);
             };
             ticker.Start();
             return () =>
@@ -254,20 +298,83 @@ sealed class KeepWarmEstimate : Component<KeepWarmEstimateProps>
             };
         }, props.StartTimestamp, props.Active);
 
-        string text = liveStart == props.StartTimestamp
-            ? liveText
-            : $"GPU keep-warm estimate: {props.Seconds}s remaining";
-        return Caption(text).Foreground(Theme.SecondaryText);
+        return Caption(text).Foreground(Theme.SecondaryText).Set(tb =>
+        {
+            textBlock = tb;
+            string current = liveStart == Props.StartTimestamp
+                ? liveText
+                : $"GPU keep-warm estimate: {Props.Seconds}s remaining";
+            if (tb.Text != current)
+                tb.Text = current;
+        });
+    }
+}
+
+sealed record StableComboBoxProps(
+    string[] Items,
+    int SelectedIndex,
+    string Header,
+    double Width,
+    double MinWidth,
+    bool IsEnabled,
+    Action<int> OnSelectedIndexChanged)
+{
+    public bool Equals(StableComboBoxProps? other) =>
+        other is not null &&
+        ReferenceEquals(Items, other.Items) &&
+        SelectedIndex == other.SelectedIndex &&
+        string.Equals(Header, other.Header, StringComparison.Ordinal) &&
+        Width.Equals(other.Width) &&
+        MinWidth.Equals(other.MinWidth) &&
+        IsEnabled == other.IsEnabled;
+
+    public override int GetHashCode() =>
+        HashCode.Combine(Items, SelectedIndex, Header, Width, MinWidth, IsEnabled);
+}
+
+// 親の再描画(onCall・画像完了等)で開いている ComboBox が再照合されスクロール位置が先頭へ戻るのを防ぐ。
+sealed class StableComboBox : Component<StableComboBoxProps>
+{
+    Action<int>? latestHandler;
+
+    protected override bool ShouldUpdate(StableComboBoxProps? oldProps, StableComboBoxProps? newProps)
+    {
+        if (newProps is not null)
+            latestHandler = newProps.OnSelectedIndexChanged;
+        bool update = !Equals(oldProps, newProps);
+#if ANIMA_STUB
+        Debug.WriteLine($"[stub] StableComboBox[{newProps?.Header}].ShouldUpdate={update}");
+#endif
+        return update;
+    }
+
+    public override Element Render()
+    {
+        var props = Props;
+        latestHandler = props.OnSelectedIndexChanged;
+#if ANIMA_STUB
+        Debug.WriteLine($"[stub] StableComboBox[{props.Header}].Render selected={props.SelectedIndex}");
+#endif
+        var box = ComboBox(props.Items, props.SelectedIndex, i => latestHandler?.Invoke(i))
+            .Header(props.Header)
+            .IsEnabled(props.IsEnabled);
+        if (!double.IsNaN(props.Width)) box = box.Width(props.Width);
+        if (!double.IsNaN(props.MinWidth)) box = box.MinWidth(props.MinWidth);
+        return box;
     }
 }
 
 sealed class Studio : Component
 {
+#if ANIMA_STUB
+    static readonly string Root = StudioStubHost.PrepareRoot();
+#else
     static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnimaStudio");
+#endif
     readonly Session run = new(Root);
     readonly GenerationNotifications notifications = new(Root);
     readonly SessionImageStore? imageStore;
-    readonly BridgeWorker worker;
+    readonly IGenerationWorker worker;
     readonly CountdownClock countdownClock = new();
     readonly List<GeneratedImage> images = [];
     readonly IReadOnlyList<CharacterPreset> characters;
@@ -334,7 +441,11 @@ sealed class Studio : Component
             includePreview = settings.IncludePreview;
         }
         catch (Exception e) { notify = includePreview = false; Fail("config", e); }
-        worker = new BridgeWorker(run, target: target);
+#if ANIMA_STUB
+        worker = StudioStubHost.CreateWorker(run, target);
+#else
+        worker = new BridgeWorkerAdapter(new BridgeWorker(run, target: target));
+#endif
 
         Parameters p;
         try { p = run.Load(); }
@@ -779,6 +890,10 @@ sealed class Studio : Component
 
     public override Element Render()
     {
+#if ANIMA_STUB
+        int renderSeq = StudioStubHost.NextRenderSeq();
+        Debug.WriteLine($"[stub] Studio.Render #{renderSeq} running={running} charIdx={characterIndex} status='{status}' callId='{callId}' images={images.Count}");
+#endif
         var (_, update) = UseReducer(0, threadSafe: true);
         bool twoColumn = UseBreakpoint(880);
         void Refresh() => update(n => n + 1);
@@ -815,6 +930,95 @@ sealed class Studio : Component
                 primary.Closed -= OnClosed;
             };
         }, ReactorApp.PrimaryWindow);
+
+#if ANIMA_STUB
+        UseEffect(() =>
+        {
+            if (ReactorApp.PrimaryWindow?.NativeWindow.Content is not Microsoft.UI.Xaml.DependencyObject root) return () => { };
+            static Microsoft.UI.Xaml.Controls.ComboBox? FindCharacterCombo(Microsoft.UI.Xaml.DependencyObject node)
+            {
+                if (node is Microsoft.UI.Xaml.Controls.ComboBox cb && Equals(cb.Header, "Character")) return cb;
+                int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(node);
+                for (int i = 0; i < count; i++)
+                {
+                    var found = FindCharacterCombo(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(node, i));
+                    if (found is not null) return found;
+                }
+                return null;
+            }
+            static void FindAllScrollViewers(Microsoft.UI.Xaml.DependencyObject node, List<Microsoft.UI.Xaml.Controls.ScrollViewer> list)
+            {
+                if (node is Microsoft.UI.Xaml.Controls.ScrollViewer sv) list.Add(sv);
+                int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(node);
+                for (int i = 0; i < count; i++)
+                    FindAllScrollViewers(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(node, i), list);
+            }
+            var dq = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            dq.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                var cb = FindCharacterCombo(root);
+                if (cb is null)
+                {
+                    Debug.WriteLine("[stub] Observer: Character ComboBox not found");
+                    return;
+                }
+                Debug.WriteLine($"[stub] Observer attached hash={cb.GetHashCode()} selected={cb.SelectedIndex} boxItem='{cb.SelectionBoxItem}' items={cb.Items.Count}");
+                cb.SelectionChanged += (_, _) => Debug.WriteLine($"[stub] WinUI.SelectionChanged selected={cb.SelectedIndex} boxItem='{cb.SelectionBoxItem}'");
+                cb.DropDownOpened += (_, _) =>
+                {
+                    Debug.WriteLine($"[stub] WinUI.DropDownOpened selected={cb.SelectedIndex} boxItem='{cb.SelectionBoxItem}'");
+                    if (cb.XamlRoot is not null && Environment.GetEnvironmentVariable("ANIMA_STUB_SCROLL_POPUP") == "1")
+                    {
+                        cb.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+                        {
+                            var popups = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(cb.XamlRoot);
+                            Debug.WriteLine($"[stub] OpenPopups count={popups.Count}");
+                            int pi = 0;
+                            foreach (var popup in popups)
+                            {
+                                var svs = new List<Microsoft.UI.Xaml.Controls.ScrollViewer>();
+                                if (popup.Child is not null) FindAllScrollViewers(popup.Child, svs);
+                                for (int si = 0; si < svs.Count; si++)
+                                {
+                                    var sv = svs[si];
+                                    bool ok = sv.ChangeView(null, 350, null, true);
+                                    Debug.WriteLine($"[stub] Popup[{pi}].SV[{si}] name='{sv.Name}' init ok={ok} off={sv.VerticalOffset:F1}/{sv.ScrollableHeight:F1} vh={sv.ViewportHeight:F1} eh={sv.ExtentHeight:F1}");
+                                }
+                                pi++;
+                            }
+                        });
+                    }
+                };
+                cb.DropDownClosed += (_, _) => Debug.WriteLine($"[stub] WinUI.DropDownClosed selected={cb.SelectedIndex} boxItem='{cb.SelectionBoxItem}'");
+                cb.Items.VectorChanged += (_, args) => Debug.WriteLine($"[stub] WinUI.Items.VectorChanged change={args.CollectionChange} index={args.Index} count={cb.Items.Count}");
+                cb.LayoutUpdated += (_, _) =>
+                {
+                    if (cb.IsDropDownOpen && cb.XamlRoot is not null)
+                    {
+                        foreach (var popup in Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(cb.XamlRoot))
+                        {
+                            if (popup.Child is null) continue;
+                            var svs = new List<Microsoft.UI.Xaml.Controls.ScrollViewer>();
+                            FindAllScrollViewers(popup.Child, svs);
+                            for (int si = 0; si < svs.Count; si++)
+                            {
+                                var sv = svs[si];
+                                double off = sv.VerticalOffset;
+                                if (si == 0 && Math.Abs(off - StudioStubHost.LastPopupOffset) > 0.5)
+                                {
+                                    var focused = Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(cb.XamlRoot);
+                                    var pos = cb.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point(0, 0));
+                                    Debug.WriteLine($"[stub] PopupSV[{si}] changed {StudioStubHost.LastPopupOffset:F1} -> {off:F1} cbPos=({pos.X:F1},{pos.Y:F1}) cbSize=({cb.ActualWidth:F1},{cb.ActualHeight:F1}) cbFocus={cb.FocusState} focused={focused?.GetType().Name} isOpen={cb.IsDropDownOpen} sel={cb.SelectedIndex}");
+                                    StudioStubHost.LastPopupOffset = off;
+                                }
+                            }
+                        }
+                    }
+                };
+            });
+            return () => { };
+        }, ReactorApp.PrimaryWindow);
+#endif
 
         // IME 変換中に毎文字再描画しないよう、未適用フラグが反転したときだけ更新する。
         void UpdateDraft(Action assign)
@@ -853,6 +1057,9 @@ sealed class Studio : Component
 
         void SelectCharacter(int index)
         {
+#if ANIMA_STUB
+            Debug.WriteLine($"[stub] SelectCharacter old={characterIndex} new={index}");
+#endif
             if (index < 0 || index >= characterLabels.Length || index == characterIndex) return;
             characterIndex = index;
             if (index == 0) characterWeight = CharacterPresets.DefaultWeightInput;
@@ -1058,12 +1265,31 @@ sealed class Studio : Component
         .BorderThickness(bottom: 1)
         .Padding(twoColumn ? 20 : 12, 8);
 
-        Element editPane = VStack(12,
-            SubHeading("Anima Aesthetic 1.1"),
-            StudioUi.WrappingRow(8,
-                ComboBox(characterLabels, characterIndex, SelectCharacter).Header("Character").Width(280),
+        Element characterRow = UseMemo(
+            () => StudioUi.WrappingRow(8,
+                Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
+                    characterLabels, characterIndex, "Character", 280, double.NaN, true, SelectCharacter)),
                 TextBox(characterWeight, v => UpdateDraft(() => characterWeight = v))
                     .Header("Character weight").Width(132).IsEnabled(SelectedCharacter is not null)),
+            characterLabels, characterIndex, characterWeight, SelectedCharacter is not null);
+
+        Element samplerRow = UseMemo(
+            () => StudioUi.WrappingRow(8,
+                TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180),
+                Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
+                    Samplers.Names, samplerIndex, "Sampler", double.NaN, 180, true, SelectSampler))),
+            seed, samplerIndex);
+
+        Element gpuRow = UseMemo(
+            () => StudioUi.WrappingRow(12,
+                Component<StableComboBox, StableComboBoxProps>(new StableComboBoxProps(
+                    Gpu.Labels, gpuIndex, "GPU (estimated USD, GPU only)", 280, double.NaN, !running, SelectGpu)),
+                TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(144).IsEnabled(!running)),
+            gpuIndex, keepWarm, running);
+
+        Element editPane = VStack(12,
+            SubHeading("Anima Aesthetic 1.1"),
+            characterRow,
             PromptBox("Prompt", prompt, v => UpdateDraft(() => prompt = v), 96, 260),
             PromptBox("Negative prompt", negative, v => UpdateDraft(() => negative = v), 72, 200),
             StudioUi.WrappingRow(8,
@@ -1071,9 +1297,7 @@ sealed class Studio : Component
                 TextBox(height, v => UpdateDraft(() => height = v)).Header("Height").Width(92),
                 TextBox(steps, v => UpdateDraft(() => steps = v)).Header("Steps").Width(92),
                 TextBox(cfg, v => UpdateDraft(() => cfg = v)).Header("CFG").Width(92)),
-            StudioUi.WrappingRow(8,
-                TextBox(seed, v => UpdateDraft(() => seed = v)).Header("Seed (-1: random)").Width(180),
-                ComboBox(Samplers.Names, samplerIndex, SelectSampler).Header("Sampler").MinWidth(180)),
+            samplerRow,
             StudioUi.WrappingRow(8,
                 Button("Load Prompt from PNG…", () => { _ = LoadPromptFromPngAsync(); })
                     .IsEnabled(!importing)
@@ -1085,9 +1309,7 @@ sealed class Studio : Component
                 : null,
             Border(Empty()).Height(1).Background(Theme.DividerStroke).Margin(0, 4),
             BodyStrong("Session & Diagnostics"),
-            StudioUi.WrappingRow(12,
-                ComboBox(Gpu.Labels, gpuIndex, SelectGpu).Header("GPU (estimated USD, GPU only)").Width(280).IsEnabled(!running),
-                TextBox(keepWarm, v => keepWarm = v).Header("Keep warm [sec]").Width(144).IsEnabled(!running)),
+            gpuRow,
             StudioUi.WrappingRow(12,
                 CheckBox(notify, v => { _ = SetNotifyAsync(v, Refresh); }, "Notify when in background"),
                 CheckBox(includePreview, v => { includePreview = v; Refresh(); }, "Include image preview").IsEnabled(notify)),
